@@ -203,6 +203,7 @@ cvar_t sv_newunit = { "sv_newunit", "0", 0, 0.0f, NULL };
 
 cvar_t sv_clienttrace = { "sv_clienttrace", "1", FCVAR_SERVER, 0.0f, NULL };
 cvar_t sv_timeout = { "sv_timeout", "60", 0, 0.0f, NULL };
+cvar_t sv_mt_profile = { "sv_mt_profile", "0", 0, 0.0f, NULL };
 #ifdef REHLDS_FIXES
 // Hard deadline (in seconds) for a client to complete a reconnect after a level change.
 // A client that SV_InactivateClients put into the reconnect-pending state but that never
@@ -8261,6 +8262,46 @@ void SV_CheckMapDifferences(void)
 	}
 }
 
+enum sv_mt_profile_phase_e
+{
+	SV_MT_PROF_CHECK_CMDS = 0,
+	SV_MT_PROF_READ_PACKETS,
+	SV_MT_PROF_PHYSICS,
+	SV_MT_PROF_RESOURCES,
+	SV_MT_PROF_TIMEOUTS,
+	SV_MT_PROF_SEND_MESSAGES,
+	SV_MT_PROF_MAP_DIFFS,
+	SV_MT_PROF_STATS,
+	SV_MT_PROF_STEAM,
+	SV_MT_PROF_TOTAL,
+	SV_MT_PROF_PHASE_COUNT
+};
+
+static double sv_mt_profile_accum[SV_MT_PROF_PHASE_COUNT];
+static int sv_mt_profile_frames;
+static double sv_mt_profile_next_report;
+
+static void SV_MT_ProfileReport()
+{
+	if (sv_mt_profile_frames <= 0)
+		return;
+
+	const double scale = 1000.0 / (double)sv_mt_profile_frames;
+	Con_Printf(
+		"[MT] frames=%d total=%.3fms check=%.3f read=%.3f phys=%.3f res=%.3f timeout=%.3f send=%.3f map=%.3f stats=%.3f steam=%.3f\n",
+		sv_mt_profile_frames,
+		sv_mt_profile_accum[SV_MT_PROF_TOTAL] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_CHECK_CMDS] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_READ_PACKETS] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_PHYSICS] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_RESOURCES] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_TIMEOUTS] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_SEND_MESSAGES] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_MAP_DIFFS] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_STATS] * scale,
+		sv_mt_profile_accum[SV_MT_PROF_STEAM] * scale);
+}
+
 void SV_Frame()
 {
 	g_RehldsHookchains.m_SV_Frame.callChain(SV_Frame_Internal);
@@ -8271,21 +8312,55 @@ void EXT_FUNC SV_Frame_Internal()
 	if (!g_psv.active)
 		return;
 
+	const bool mtProfile = sv_mt_profile.value != 0.0f;
+	const double mtFrameStart = mtProfile ? Sys_FloatTime() : 0.0;
+
+	auto run = [&](int phase, void (*fn)())
+	{
+		if (!mtProfile)
+		{
+			fn();
+			return;
+		}
+
+		const double start = Sys_FloatTime();
+		fn();
+		sv_mt_profile_accum[phase] += Sys_FloatTime() - start;
+	};
+
 	gGlobalVariables.frametime = host_frametime;
 	g_psv.oldtime = g_psv.time;
-	SV_CheckCmdTimes();
-	SV_ReadPackets();
+	run(SV_MT_PROF_CHECK_CMDS, SV_CheckCmdTimes);
+	run(SV_MT_PROF_READ_PACKETS, SV_ReadPackets);
 	if (SV_IsSimulating())
 	{
-		SV_Physics();
+		run(SV_MT_PROF_PHYSICS, SV_Physics);
 		g_psv.time += host_frametime;
 	}
-	SV_RequestMissingResourcesFromClients();
-	SV_CheckTimeouts();
-	SV_SendClientMessages();
-	SV_CheckMapDifferences();
-	SV_GatherStatistics();
-	Steam_RunFrame();
+	run(SV_MT_PROF_RESOURCES, SV_RequestMissingResourcesFromClients);
+	run(SV_MT_PROF_TIMEOUTS, SV_CheckTimeouts);
+	run(SV_MT_PROF_SEND_MESSAGES, SV_SendClientMessages);
+	run(SV_MT_PROF_MAP_DIFFS, SV_CheckMapDifferences);
+	run(SV_MT_PROF_STATS, SV_GatherStatistics);
+	run(SV_MT_PROF_STEAM, Steam_RunFrame);
+
+	if (!mtProfile)
+		return;
+
+	const double now = Sys_FloatTime();
+	sv_mt_profile_accum[SV_MT_PROF_TOTAL] += now - mtFrameStart;
+	++sv_mt_profile_frames;
+
+	if (sv_mt_profile_next_report == 0.0)
+		sv_mt_profile_next_report = now + 5.0;
+
+	if (now >= sv_mt_profile_next_report)
+	{
+		SV_MT_ProfileReport();
+		Q_memset(sv_mt_profile_accum, 0, sizeof(sv_mt_profile_accum));
+		sv_mt_profile_frames = 0;
+		sv_mt_profile_next_report = now + 5.0;
+	}
 }
 
 void SV_Drop_f(void)
@@ -8461,6 +8536,7 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_skyvec_y);
 	Cvar_RegisterVariable(&sv_skyvec_z);
 	Cvar_RegisterVariable(&sv_timeout);
+	Cvar_RegisterVariable(&sv_mt_profile);
 #ifdef REHLDS_FIXES
 	Cvar_RegisterVariable(&sv_reconnect_timeout);
 #endif // REHLDS_FIXES

@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - mt-base
       - mt-experiment
     paths-ignore:
       - '**.md'
