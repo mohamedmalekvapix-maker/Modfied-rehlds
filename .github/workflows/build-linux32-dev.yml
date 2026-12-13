@@ -1,0 +1,58 @@
+name: Build Linux 32-bit (dev)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - mt-base
+      - mt-experiment
+    paths-ignore:
+      - '**.md'
+
+jobs:
+  build:
+    name: Linux 32-bit
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            gcc-multilib \
+            g++-multilib \
+            libc6-dev-i386 \
+            cmake \
+            file
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Package dev binaries
+        run: |
+          mkdir -p dist
+          cp build/rehlds/engine_i486.so dist/
+          cp build/rehlds/dedicated/hlds_linux dist/
+          cp build/rehlds/HLTV/Console/hltv dist/ || true
+          cp build/rehlds/HLTV/Core/core.so dist/ || true
+          cp build/rehlds/HLTV/Proxy/proxy.so dist/ || true
+          cp build/rehlds/HLTV/DemoPlayer/demoplayer.so dist/ || true
+          cp build/rehlds/filesystem/FileSystem_Stdio/filesystem_stdio.so dist/ || true
+          file dist/engine_i486.so
+          file dist/hlds_linux
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehlds-linux32-dev
+          path: dist/*
