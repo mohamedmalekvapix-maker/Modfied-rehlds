@@ -16,22 +16,33 @@ jobs:
     name: Linux 32-bit
     runs-on: ubuntu-24.04
 
+    # Build against Debian 11 so the binaries keep the old glibc ABI and run
+    # on game hosts that are not on the newest distro.
+    container: debian:11-slim
+
     steps:
+      - name: Install build dependencies
+        run: |
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            gcc-multilib \
+            g++-multilib \
+            libc6-dev \
+            libc6-dev-i386 \
+            cmake \
+            git \
+            file \
+            ca-certificates
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-multilib \
-            g++-multilib \
-            libc6-dev-i386 \
-            cmake \
-            file
+      - name: Configure git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
