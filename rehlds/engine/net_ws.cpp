@@ -92,6 +92,9 @@ static std::atomic<int> net_send_fatal_error(0);
 
 static const size_t NET_SEND_QUEUE_LIMIT = 4096;
 
+static void NET_StartSendThread();
+static void NET_StopSendThread();
+
 #ifdef _WIN32
 HANDLE hNetThread;
 DWORD dwNetThreadId;
