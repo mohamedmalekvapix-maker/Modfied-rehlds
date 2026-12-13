@@ -2,6 +2,9 @@
 
 Fork of [ReHLDS](https://github.com/rehlds/ReHLDS) for a controlled multithreading experiment.
 
+Base commit: `f609c87ff93ac5e4c43c0503bf7ba7722ddffd59` — matches the test server's
+`ReHLDS 3.15.0.904-dev` build.
+
 ## Goal
 
 Measure whether parts of the ReHLDS game tick can run on worker threads without breaking
