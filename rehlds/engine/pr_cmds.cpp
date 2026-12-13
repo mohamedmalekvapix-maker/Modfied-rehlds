@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "mt_mapload.h"
 
 vec_t gHullMins[4][3] = {
 		{ 0.0f,   0.0f,   0.0f },
@@ -1426,6 +1427,10 @@ int EXT_FUNC PF_precache_model_I_internal(const char *s)
 				g_psv.models[i] = Mod_ForName(s, TRUE, TRUE);
 				if (!iOptional)
 					g_psv.model_precache_flags[i] |= RES_FATALIFMISSING;
+
+				// Remember this map's model list so the next map change can
+				// start reading common player/weapon models immediately.
+				MT_MapLoad_RecordModel(s);
 
 				return i;
 			}

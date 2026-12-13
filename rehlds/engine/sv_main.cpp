@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "mt_mapload.h"
 
 typedef struct full_packet_entities_s
 {
@@ -204,6 +205,8 @@ cvar_t sv_newunit = { "sv_newunit", "0", 0, 0.0f, NULL };
 cvar_t sv_clienttrace = { "sv_clienttrace", "1", FCVAR_SERVER, 0.0f, NULL };
 cvar_t sv_timeout = { "sv_timeout", "60", 0, 0.0f, NULL };
 cvar_t sv_mt_profile = { "sv_mt_profile", "0", 0, 0.0f, NULL };
+cvar_t sv_mt_mapload = { "sv_mt_mapload", "0", 0, 0.0f, NULL };
+cvar_t sv_mt_mapload_threads = { "sv_mt_mapload_threads", "2", 0, 0.0f, NULL };
 #ifdef REHLDS_FIXES
 // Hard deadline (in seconds) for a client to complete a reconnect after a level change.
 // A client that SV_InactivateClients put into the reconnect-pending state but that never
@@ -6347,10 +6350,14 @@ void EXT_FUNC SV_ActivateServer_internal(int runPhysics)
 #ifdef REHLDS_FIXES
 	Info_SetFieldsToTransmit();
 #endif
+
+	MT_MapLoad_End();
 }
 
 void SV_ServerShutdown(void)
 {
+	MT_MapLoad_End();
+
 	Steam_NotifyOfLevelChange();
 	gGlobalVariables.time = g_psv.time;
 
@@ -6397,6 +6404,8 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 	Log_Printf("Loading map \"%s\"\n", server);
 	Log_PrintServerVars();
 	NET_Config((qboolean)(g_psvs.maxclients > 1));
+
+	MT_MapLoad_Begin(server);
 
 	pszhost = Cvar_VariableString("hostname");
 	if (pszhost && *pszhost == '\0')
@@ -6544,8 +6553,11 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 	{
 		Con_Printf("Couldn't spawn server %s\n", g_psv.modelname);
 		g_psv.active = FALSE;
+		MT_MapLoad_End();
 		return 0;
 	}
+
+	MT_MapLoad_AddEntities(g_psv.worldmodel->entities);
 
 #ifdef REHLDS_FIXES
 	// Originally check was called only in singleplayer mode, that is why this "if" here (see Mod_LeafPVS, gPVS is not NULL for multiplayer)
@@ -6570,6 +6582,7 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 		{
 			Con_Printf("Couldn't CRC client side dll:  %s\n", szDllName);
 			g_psv.active = FALSE;
+			MT_MapLoad_End();
 			return 0;
 		}
 	}
@@ -6584,6 +6597,7 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 		{
 			Con_Printf("Couldn't CRC server map:  %s\n", g_psv.modelname);
 			g_psv.active = FALSE;
+			MT_MapLoad_End();
 			return 0;
 		}
 		CM_CalcPAS(g_psv.worldmodel);
@@ -8537,6 +8551,8 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_skyvec_z);
 	Cvar_RegisterVariable(&sv_timeout);
 	Cvar_RegisterVariable(&sv_mt_profile);
+	Cvar_RegisterVariable(&sv_mt_mapload);
+	Cvar_RegisterVariable(&sv_mt_mapload_threads);
 #ifdef REHLDS_FIXES
 	Cvar_RegisterVariable(&sv_reconnect_timeout);
 #endif // REHLDS_FIXES

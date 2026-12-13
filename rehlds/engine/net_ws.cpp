@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "mt_mapload.h"
 
 #ifndef _WIN32
 #include <pthread.h>
@@ -1664,6 +1665,8 @@ static void NET_MTStatus_f()
 	Con_Printf("MT: receive thread %s (cvar %s)\n",
 		net_thread_initialized ? "running" : "stopped",
 		sv_mt_netthread.value != 0.0f ? "on" : "off");
+
+	MT_MapLoad_PrintStatus();
 }
 
 static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker)

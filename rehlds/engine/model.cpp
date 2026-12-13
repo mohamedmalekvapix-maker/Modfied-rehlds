@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "mt_mapload.h"
 
 model_t *loadmodel;
 char loadname[MAX_MODEL_NAME];
@@ -284,8 +285,11 @@ model_t *Mod_LoadModel(model_t *mod, qboolean crash, qboolean trackCRC)
 		mod->name[sizeof(mod->name) - 1] = '\0';
 	}
 
-	// load the file
-	buf = COM_LoadFileForMe(mod->name, &length);
+	// load the file; a map-load worker may already have prefetched it
+	buf = MT_MapLoad_TakeFile(mod->name, &length);
+	if (!buf)
+		buf = COM_LoadFileForMe(mod->name, &length);
+
 	if (!buf)
 	{
 		if (crash)

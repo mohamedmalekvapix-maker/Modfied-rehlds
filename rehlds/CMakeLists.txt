@@ -142,6 +142,7 @@ set(ENGINE_SRCS
 	engine/pr_edict.cpp
 	engine/wad.cpp
 	engine/model.cpp
+	engine/mt_mapload.cpp
 	engine/world.cpp
 	engine/zone.cpp
 	engine/cmd.cpp

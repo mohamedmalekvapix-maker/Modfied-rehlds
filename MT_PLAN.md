@@ -74,6 +74,28 @@ Test procedure:
 
 `sv_mt_status` prints worker state and queue counters from the server console.
 
+#### Phase 2c - parallel map-load prefetch
+
+- `sv_mt_mapload 1` enables model prefetch during map load; `sv_mt_mapload_threads`
+  sets the worker count (1-4, default 2).
+- The map BSP is queued first, then every model referenced by the BSP entity lump,
+  then the models precached by the previous map (player/weapon assets).
+- Workers only read raw files into private buffers. Path resolution happens on the
+  main thread with `FS_GetLocalPath`, because the stdio filesystem uses process-wide
+  state for case-insensitive lookups and pack handles. Workers use plain POSIX reads,
+  so they never touch the filesystem object.
+- `Mod_LoadModel` consumes a prefetched buffer if one is ready; otherwise it falls
+  back to the normal synchronous `COM_LoadFileForMe` path. Parsing, hunk allocation,
+  the game DLL `pfnModelLoad` call and every AMXX callback stay on the main thread.
+- A file that is still queued when the main thread needs it is dropped from the
+  prefetch queue and loaded synchronously, so prefetching never adds latency to a
+  model the engine is waiting for.
+- The prefetch window ends in `SV_ActivateServer`, after entity spawn and
+  `PrecacheModelSpecifiedFiles`.
+- Worker memory is capped at 64 MB of ready buffers; anything still buffered is
+  released when the map load finishes.
+- Default is `0`, so stock behavior is unchanged.
+
 Important build constraint: the engine must not use `std::thread`, `std::mutex`,
 `std::condition_variable` or `std::deque`. Those pull in `GLIBCXX_3.4.22`, which
 the libstdc++ shipped with old game hosts does not provide. Use pthreads instead.
