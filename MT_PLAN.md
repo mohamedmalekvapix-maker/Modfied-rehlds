@@ -43,6 +43,24 @@ we get a measurable tick-time improvement at 32 players with no gameplay or plug
 - Parallelize one independent subsystem first (for example per-client network encoding).
 - Compare tick time and CPU usage against the baseline.
 
+#### Phase 2a - UDP send worker (first prototype)
+
+- `sv_mt_sendthread 1` enables a worker thread that owns outgoing UDP sends.
+- Main thread builds packets and queues them; the worker performs the socket sends.
+- Queue is bounded (4096 packets) and preserves FIFO order.
+- If the queue is full, the producer waits instead of dropping reliable packets.
+- Direct fallback is used while the worker is stopped.
+- Default is `0`, so stock behavior is unchanged.
+
+Test procedure:
+
+1. Start with `sv_mt_sendthread 0` and `sv_mt_profile 1`.
+2. Record the `[MT]` send value at the current player count.
+3. Set `sv_mt_sendthread 1` and record the same value again.
+4. Compare CPU usage of the server process with `top -H` (one thread should
+   carry the packet sends).
+5. Check for packet loss, choke, connection drops and gameplay desync.
+
 ### Phase 3 - game-logic prototype
 
 - Bots-only, plugins disabled.
