@@ -20,3 +20,4 @@
 **/msvc/ipch
 
 rehlds/version/appversion.h
+artifacts/
