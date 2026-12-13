@@ -233,7 +233,7 @@ static bool mt_enqueue(const char *name)
 
 	char path[MAX_PATH];
 	const char *local = FS_GetLocalPath(name, path, sizeof(path));
-	if (!local || !local[0] || Q_strlen(local) >= MAX_PATH)
+	if (!local || !local[0] || Q_strlen(local) >= MAX_PATH - 1)
 		return false;
 
 	pthread_mutex_lock(&mt_mutex);
