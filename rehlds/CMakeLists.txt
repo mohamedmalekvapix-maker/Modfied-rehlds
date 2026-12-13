@@ -20,6 +20,8 @@
 cmake_minimum_required(VERSION 3.1)
 project(engine CXX)
 
+find_package(Threads REQUIRED)
+
 option(DEBUG "Build with debug information." OFF)
 option(USE_STATIC_LIBSTDC "Enables static linking libstdc++." OFF)
 
@@ -225,6 +227,8 @@ if (CMAKE_BUILD_TYPE MATCHES Unittests)
 else()
 	add_library(engine SHARED ${appversion.sh} ${ENGINE_SRCS})
 endif()
+
+target_link_libraries(engine PRIVATE Threads::Threads)
 
 if (NOT TARGET bzip2)
 	add_subdirectory(../dep/bzip2 bzip2)

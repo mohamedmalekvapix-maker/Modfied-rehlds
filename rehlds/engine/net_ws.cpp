@@ -28,6 +28,13 @@
 
 #include "precompiled.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 qboolean net_thread_initialized;
 
 loopback_t loopbacks[2];
@@ -67,6 +74,24 @@ LONGPACKET gNetSplit;
 net_messages_t *messages[NS_MAX];
 net_messages_t *normalqueue;
 
+struct net_send_job_t
+{
+	netsrc_t sock;
+	netadr_t to;
+	std::vector<byte> data;
+};
+
+static std::thread net_send_thread;
+static std::mutex net_send_mutex;
+static std::condition_variable net_send_cv;
+static std::deque<net_send_job_t> net_send_queue;
+static std::atomic<bool> net_send_stop(false);
+static std::atomic<bool> net_send_thread_started(false);
+static std::mutex net_send_direct_mutex;
+static std::atomic<int> net_send_fatal_error(0);
+
+static const size_t NET_SEND_QUEUE_LIMIT = 4096;
+
 #ifdef _WIN32
 HANDLE hNetThread;
 DWORD dwNetThreadId;
@@ -93,6 +118,7 @@ cvar_t ipx_clientport = { "ipx_clientport", "0", 0, 0.0f, NULL };
 
 cvar_t fakelag = { "fakelag", "0.0", 0, 0.0f, NULL };
 cvar_t fakeloss = { "fakeloss", "0.0", 0, 0.0f, NULL };
+cvar_t sv_mt_sendthread = { "sv_mt_sendthread", "0", 0, 0.0f, NULL };
 cvar_t net_graph = { "net_graph", "0", FCVAR_ARCHIVE, 0.0f, NULL };
 cvar_t net_graphwidth = { "net_graphwidth", "150", 0, 0.0f, NULL };
 cvar_t net_scale = { "net_scale", "5", FCVAR_ARCHIVE, 0.0f, NULL };
@@ -1270,10 +1296,12 @@ void NET_AllocateQueues()
 	}
 
 	NET_StartThread();
+	NET_StartSendThread();
 }
 
 void NET_FlushQueues()
 {
+	NET_StopSendThread();
 	NET_StopThread();
 
 	for (int i = 0; i < NS_MAX; i++)
@@ -1374,7 +1402,62 @@ void EXT_FUNC NET_SendPacket_api(unsigned int length, void *data, const netadr_t
 	NET_SendPacket(NS_SERVER, length, data, to);
 }
 
-void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
+static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker);
+
+static void NET_SendThreadLoop()
+{
+	while (true)
+	{
+		net_send_job_t job;
+		{
+			std::unique_lock<std::mutex> lock(net_send_mutex);
+			net_send_cv.wait(lock, [] {
+				return net_send_stop.load() || !net_send_queue.empty();
+			});
+			if (net_send_stop.load() && net_send_queue.empty())
+				break;
+
+			job = std::move(net_send_queue.front());
+			net_send_queue.pop_front();
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(net_send_direct_mutex);
+			NET_SendPacketDirect(job.sock, (int)job.data.size(), job.data.data(), job.to, true);
+		}
+
+		net_send_cv.notify_all();
+	}
+}
+
+static void NET_StartSendThread()
+{
+	if (net_send_thread_started.exchange(true))
+		return;
+
+	net_send_stop.store(false);
+	net_send_thread = std::thread(NET_SendThreadLoop);
+}
+
+static void NET_StopSendThread()
+{
+	if (!net_send_thread_started.exchange(false))
+		return;
+
+	{
+		std::lock_guard<std::mutex> lock(net_send_mutex);
+		net_send_stop.store(true);
+	}
+	net_send_cv.notify_all();
+
+	if (net_send_thread.joinable())
+		net_send_thread.join();
+
+	std::lock_guard<std::mutex> lock(net_send_mutex);
+	net_send_queue.clear();
+}
+
+static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker)
 {
 	if (to.type == NA_LOOPBACK)
 	{
@@ -1411,7 +1494,8 @@ void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
 #endif // _WIN32
 	else
 	{
-		Sys_Error("%s: bad address type", __func__);
+		net_send_fatal_error.store(-1);
+		return;
 	}
 
 	struct sockaddr addr;
@@ -1440,20 +1524,67 @@ void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
 		// let dedicated servers continue after errors
 		if (g_pcls.state == ca_dedicated)
 		{
-			Con_Printf("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
+			if (!fromWorker)
+				Con_Printf("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
 		}
 		else
 		{
 			if (err == WSAEADDRNOTAVAIL || err == WSAENOBUFS)
 			{
-				Con_DPrintf("%s: Warning: %s : %s\n", __func__, NET_ErrorString(err), NET_AdrToString(to));
+				if (!fromWorker)
+					Con_DPrintf("%s: Warning: %s : %s\n", __func__, NET_ErrorString(err), NET_AdrToString(to));
 			}
 			else
 			{
-				Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
+				if (fromWorker)
+					net_send_fatal_error.store(err);
+				else
+					Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
 			}
 		}
 	}
+}
+
+void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
+{
+	if (to.type == NA_LOOPBACK)
+	{
+		NET_SendLoopPacket(sock, length, data, to);
+		return;
+	}
+
+	int fatal = net_send_fatal_error.exchange(0);
+	if (fatal)
+	{
+		if (fatal == -1)
+			Sys_Error("%s: bad address type", __func__);
+
+		Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(fatal));
+	}
+
+	if (sv_mt_sendthread.value != 0.0f && net_send_thread_started.load())
+	{
+		net_send_job_t job;
+		job.sock = sock;
+		job.to = to;
+		job.data.assign((byte *)data, (byte *)data + length);
+
+		std::unique_lock<std::mutex> lock(net_send_mutex);
+		net_send_cv.wait(lock, [] {
+			return net_send_stop.load() || net_send_queue.size() < NET_SEND_QUEUE_LIMIT;
+		});
+
+		if (!net_send_stop.load())
+		{
+			net_send_queue.push_back(std::move(job));
+			lock.unlock();
+			net_send_cv.notify_all();
+			return;
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(net_send_direct_mutex);
+	NET_SendPacketDirect(sock, length, data, to, false);
 }
 
 
@@ -1970,6 +2101,7 @@ void NET_Init()
 #endif // _WIN32
 	Cvar_RegisterVariable(&fakelag);
 	Cvar_RegisterVariable(&fakeloss);
+	Cvar_RegisterVariable(&sv_mt_sendthread);
 	Cvar_RegisterVariable(&net_graph);
 	Cvar_RegisterVariable(&net_graphwidth);
 	Cvar_RegisterVariable(&net_scale);
@@ -2037,6 +2169,8 @@ void NET_ClearLagData(qboolean bClient, qboolean bServer)
 
 void NET_Shutdown()
 {
+	NET_StopSendThread();
+
 	NET_ThreadLock();
 
 	NET_ClearLaggedList(g_pLagData);
