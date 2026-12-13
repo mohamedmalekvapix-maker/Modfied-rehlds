@@ -101,6 +101,12 @@ static bool net_send_thread_started = false;
 static bool net_send_stop = false;
 static int net_send_fatal_error = 0;
 
+// stats for sv_mt_status
+static int net_send_queued_total = 0;
+static int net_send_worker_total = 0;
+static int net_send_direct_total = 0;
+static int net_send_max_queue = 0;
+
 static void NET_StartSendThread();
 static void NET_StopSendThread();
 #endif // _WIN32
@@ -109,7 +115,11 @@ static void NET_StopSendThread();
 HANDLE hNetThread;
 DWORD dwNetThreadId;
 CRITICAL_SECTION net_cs;
-#endif
+#else
+static pthread_t hNetThread;
+static pthread_mutex_t net_cs;
+static volatile bool net_thread_stop_requested = false;
+#endif // _WIN32
 
 cvar_t net_address = { "net_address", "", 0, 0.0f, NULL };
 cvar_t ipname = { "ip", "localhost", 0, 0.0f, NULL };
@@ -132,6 +142,7 @@ cvar_t ipx_clientport = { "ipx_clientport", "0", 0, 0.0f, NULL };
 cvar_t fakelag = { "fakelag", "0.0", 0, 0.0f, NULL };
 cvar_t fakeloss = { "fakeloss", "0.0", 0, 0.0f, NULL };
 cvar_t sv_mt_sendthread = { "sv_mt_sendthread", "0", 0, 0.0f, NULL };
+cvar_t sv_mt_netthread = { "sv_mt_netthread", "0", 0, 0.0f, NULL };
 cvar_t net_graph = { "net_graph", "0", FCVAR_ARCHIVE, 0.0f, NULL };
 cvar_t net_graphwidth = { "net_graphwidth", "150", 0, 0.0f, NULL };
 cvar_t net_scale = { "net_scale", "5", FCVAR_ARCHIVE, 0.0f, NULL };
@@ -144,6 +155,11 @@ void NET_ThreadLock()
 	{
 		EnterCriticalSection(&net_cs);
 	}
+#else
+	if (use_thread && net_thread_initialized)
+	{
+		pthread_mutex_lock(&net_cs);
+	}
 #endif // _WIN32
 }
 
@@ -153,6 +169,11 @@ void NET_ThreadUnlock()
 	if (use_thread && net_thread_initialized)
 	{
 		LeaveCriticalSection(&net_cs);
+	}
+#else
+	if (use_thread && net_thread_initialized)
+	{
+		pthread_mutex_unlock(&net_cs);
 	}
 #endif // _WIN32
 }
@@ -1171,6 +1192,74 @@ DWORD WINAPI NET_ThreadMain(LPVOID lpThreadParameter)
 
 #endif // _WIN32
 
+#ifndef _WIN32
+// Receives UDP packets on its own thread and pushes complete messages into
+// the same queue the Windows network thread uses. The main thread only reads
+// finished packets, so socket I/O and split-packet reassembly run in parallel
+// with the game frame. Nothing here calls the game DLL or AMXX.
+static void *NET_ThreadMainPosix(void *)
+{
+	while (!net_thread_stop_requested)
+	{
+		fd_set fdset;
+		FD_ZERO(&fdset);
+
+		SOCKET number = 0;
+		for (int sock = 0; sock < NS_MAX; sock++)
+		{
+			SOCKET net_socket = ip_sockets[sock];
+			if (net_socket != INV_SOCK)
+			{
+				FD_SET(net_socket, &fdset);
+
+				if (number < net_socket)
+					number = net_socket;
+			}
+		}
+
+		struct timeval tv;
+		tv.tv_sec = 0;
+		tv.tv_usec = 20 * 1000;
+
+		int ready = select((int)(number + 1), &fdset, NULL, NULL, &tv);
+		if (ready <= 0)
+			continue;
+
+		for (int sock = 0; sock < NS_MAX; sock++)
+		{
+			bool bret;
+
+			NET_ThreadLock();
+			bret = NET_QueuePacket((netsrc_t)sock);
+			if (bret)
+			{
+				net_messages_t *pmsg = NET_AllocMsg(in_message.cursize);
+				pmsg->next = nullptr;
+				Q_memcpy(pmsg->buffer, in_message.data, in_message.cursize);
+				Q_memcpy(&pmsg->from, &in_from, sizeof(pmsg->from));
+
+				// add to tail of the list
+				net_messages_t *p = messages[sock];
+				if (p)
+				{
+					while (p->next)
+						p = p->next;
+
+					p->next = pmsg;
+				}
+				else
+				{
+					messages[sock] = pmsg;
+				}
+			}
+			NET_ThreadUnlock();
+		}
+	}
+
+	return NULL;
+}
+#endif // _WIN32
+
 void NET_StartThread()
 {
 	if (use_thread)
@@ -1189,6 +1278,24 @@ void NET_StartThread()
 				use_thread = FALSE;
 				Sys_Error("%s: Couldn't initialize network thread, run without -netthread\n", __func__);
 			}
+#else
+			// Recursive, because NET_LagPacket -> NET_ClearLagData takes the
+			// same lock while it is already held (Windows critical sections are
+			// recursive too).
+			pthread_mutexattr_t csattr;
+			pthread_mutexattr_init(&csattr);
+			pthread_mutexattr_settype(&csattr, PTHREAD_MUTEX_RECURSIVE);
+			pthread_mutex_init(&net_cs, &csattr);
+			pthread_mutexattr_destroy(&csattr);
+
+			net_thread_stop_requested = false;
+			if (pthread_create(&hNetThread, NULL, NET_ThreadMainPosix, NULL) != 0)
+			{
+				pthread_mutex_destroy(&net_cs);
+				net_thread_initialized = FALSE;
+				use_thread = FALSE;
+				Sys_Error("%s: Couldn't initialize network thread, run without -netthread\n", __func__);
+			}
 #endif // _WIN32
 		}
 	}
@@ -1203,6 +1310,10 @@ void NET_StopThread()
 #ifdef _WIN32
 			TerminateThread(hNetThread, 0);
 			DeleteCriticalSection(&net_cs);
+#else
+			net_thread_stop_requested = true;
+			pthread_join(hNetThread, NULL);
+			pthread_mutex_destroy(&net_cs);
 #endif // _WIN32
 			net_thread_initialized = FALSE;
 		}
@@ -1252,6 +1363,14 @@ void NET_FreeMsg(net_messages_t *pmsg)
 qboolean NET_GetPacket(netsrc_t sock)
 {
 	qboolean bret;
+
+	// Allow switching the receive thread on at runtime. Turning it back off
+	// requires a restart, because queued packets were produced by the thread.
+	if (!use_thread && sv_mt_netthread.value != 0.0f)
+	{
+		use_thread = TRUE;
+		NET_StartThread();
+	}
 
 	NET_AdjustLag();
 	NET_ThreadLock();
@@ -1456,6 +1575,7 @@ static void *NET_SendThreadLoop(void *)
 		job = net_send_queue[net_send_head];
 		net_send_head = (net_send_head + 1) % NET_SEND_QUEUE_LIMIT;
 		net_send_count--;
+		net_send_worker_total++;
 		pthread_cond_signal(&net_send_space_cv);
 		pthread_mutex_unlock(&net_send_mutex);
 
@@ -1479,6 +1599,10 @@ static void NET_StartSendThread()
 	net_send_tail = 0;
 	net_send_count = 0;
 	net_send_fatal_error = 0;
+	net_send_queued_total = 0;
+	net_send_worker_total = 0;
+	net_send_direct_total = 0;
+	net_send_max_queue = 0;
 
 	if (pthread_create(&net_send_thread, NULL, NET_SendThreadLoop, NULL) != 0)
 	{
@@ -1518,6 +1642,29 @@ static void NET_StopSendThread()
 static void NET_StartSendThread() {}
 static void NET_StopSendThread() {}
 #endif // _WIN32
+
+static void NET_MTStatus_f()
+{
+#ifndef _WIN32
+	int queue;
+
+	pthread_mutex_lock(&net_send_mutex);
+	queue = net_send_count;
+	pthread_mutex_unlock(&net_send_mutex);
+
+	Con_Printf("MT: send thread %s (cvar %s), queue %d/%d, queued %d, sent %d, direct %d, max queue %d\n",
+		net_send_thread_started ? "running" : "stopped",
+		sv_mt_sendthread.value != 0.0f ? "on" : "off",
+		queue, NET_SEND_QUEUE_LIMIT,
+		net_send_queued_total, net_send_worker_total, net_send_direct_total, net_send_max_queue);
+#else
+	Con_Printf("MT: send thread is not available on this platform\n");
+#endif
+
+	Con_Printf("MT: receive thread %s (cvar %s)\n",
+		net_thread_initialized ? "running" : "stopped",
+		sv_mt_netthread.value != 0.0f ? "on" : "off");
+}
 
 static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker)
 {
@@ -1653,6 +1800,9 @@ void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
 				net_send_queue[net_send_tail] = job;
 				net_send_tail = (net_send_tail + 1) % NET_SEND_QUEUE_LIMIT;
 				net_send_count++;
+				net_send_queued_total++;
+				if (net_send_count > net_send_max_queue)
+					net_send_max_queue = net_send_count;
 				pthread_mutex_unlock(&net_send_mutex);
 				pthread_cond_signal(&net_send_work_cv);
 				return;
@@ -2169,6 +2319,7 @@ void MaxPlayers_f()
 void NET_Init()
 {
 	Cmd_AddCommand("maxplayers", MaxPlayers_f);
+	Cmd_AddCommand("sv_mt_status", NET_MTStatus_f);
 
 	Cvar_RegisterVariable(&net_address);
 	Cvar_RegisterVariable(&ipname);
@@ -2186,12 +2337,16 @@ void NET_Init()
 	Cvar_RegisterVariable(&fakelag);
 	Cvar_RegisterVariable(&fakeloss);
 	Cvar_RegisterVariable(&sv_mt_sendthread);
+	Cvar_RegisterVariable(&sv_mt_netthread);
 	Cvar_RegisterVariable(&net_graph);
 	Cvar_RegisterVariable(&net_graphwidth);
 	Cvar_RegisterVariable(&net_scale);
 	Cvar_RegisterVariable(&net_graphpos);
 
 	if (COM_CheckParm("-netthread"))
+		use_thread = TRUE;
+
+	if (sv_mt_netthread.value != 0.0f)
 		use_thread = TRUE;
 
 	if (COM_CheckParm("-netsleep"))
@@ -2254,6 +2409,7 @@ void NET_ClearLagData(qboolean bClient, qboolean bServer)
 void NET_Shutdown()
 {
 	NET_StopSendThread();
+	NET_StopThread();
 
 	NET_ThreadLock();
 

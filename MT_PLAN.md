@@ -61,6 +61,23 @@ Test procedure:
    carry the packet sends).
 5. Check for packet loss, choke, connection drops and gameplay desync.
 
+#### Phase 2b - UDP receive thread (ported from the Windows path)
+
+- `sv_mt_netthread 1` enables the receive thread on Linux.
+- The thread owns socket reads and split-packet reassembly, then pushes complete
+  messages into the queue ReHLDS already uses for its Windows network thread.
+- The main thread only consumes finished packets, so it never blocks on recvfrom.
+- Lock is a recursive pthread mutex, matching Windows critical-section semantics
+  (the lag functions re-enter the same lock).
+- Takes effect at runtime when the cvar is set; turning it off needs a restart.
+- Default is `0`.
+
+`sv_mt_status` prints worker state and queue counters from the server console.
+
+Important build constraint: the engine must not use `std::thread`, `std::mutex`,
+`std::condition_variable` or `std::deque`. Those pull in `GLIBCXX_3.4.22`, which
+the libstdc++ shipped with old game hosts does not provide. Use pthreads instead.
+
 ### Phase 3 - game-logic prototype
 
 - Bots-only, plugins disabled.
