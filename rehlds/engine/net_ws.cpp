@@ -28,12 +28,9 @@
 
 #include "precompiled.h"
 
-#include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <mutex>
-#include <thread>
-#include <vector>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 qboolean net_thread_initialized;
 
@@ -74,26 +71,39 @@ LONGPACKET gNetSplit;
 net_messages_t *messages[NS_MAX];
 net_messages_t *normalqueue;
 
+#ifndef _WIN32
 struct net_send_job_t
 {
 	netsrc_t sock;
 	netadr_t to;
-	std::vector<byte> data;
+	int length;
+	unsigned char *data;
 };
 
-static std::thread net_send_thread;
-static std::mutex net_send_mutex;
-static std::condition_variable net_send_cv;
-static std::deque<net_send_job_t> net_send_queue;
-static std::atomic<bool> net_send_stop(false);
-static std::atomic<bool> net_send_thread_started(false);
-static std::mutex net_send_direct_mutex;
-static std::atomic<int> net_send_fatal_error(0);
+// The send queue deliberately avoids the C++ standard threading library.
+// Hosts running the engine often ship an old libstdc++, and std::thread,
+// std::mutex and std::condition_variable require GLIBCXX_3.4.22 or newer.
+// Plain pthreads only depend on the glibc symbols those hosts already have.
 
-static const size_t NET_SEND_QUEUE_LIMIT = 4096;
+static const int NET_SEND_QUEUE_LIMIT = 4096;
+
+static net_send_job_t net_send_queue[NET_SEND_QUEUE_LIMIT];
+static int net_send_head;
+static int net_send_tail;
+static int net_send_count;
+
+static pthread_mutex_t net_send_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t net_send_space_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t net_send_work_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t net_send_direct_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t net_send_thread;
+static bool net_send_thread_started = false;
+static bool net_send_stop = false;
+static int net_send_fatal_error = 0;
 
 static void NET_StartSendThread();
 static void NET_StopSendThread();
+#endif // _WIN32
 
 #ifdef _WIN32
 HANDLE hNetThread;
@@ -1407,58 +1417,107 @@ void EXT_FUNC NET_SendPacket_api(unsigned int length, void *data, const netadr_t
 
 static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker);
 
-static void NET_SendThreadLoop()
+#ifndef _WIN32
+static void NET_SetSendFatalError(int err)
+{
+	pthread_mutex_lock(&net_send_mutex);
+	net_send_fatal_error = err;
+	pthread_mutex_unlock(&net_send_mutex);
+}
+
+static int NET_TakeSendFatalError()
+{
+	pthread_mutex_lock(&net_send_mutex);
+	int err = net_send_fatal_error;
+	net_send_fatal_error = 0;
+	pthread_mutex_unlock(&net_send_mutex);
+	return err;
+}
+
+static void *NET_SendThreadLoop(void *)
 {
 	while (true)
 	{
 		net_send_job_t job;
-		{
-			std::unique_lock<std::mutex> lock(net_send_mutex);
-			net_send_cv.wait(lock, [] {
-				return net_send_stop.load() || !net_send_queue.empty();
-			});
-			if (net_send_stop.load() && net_send_queue.empty())
-				break;
 
-			job = std::move(net_send_queue.front());
-			net_send_queue.pop_front();
+		pthread_mutex_lock(&net_send_mutex);
+		while (!net_send_stop && net_send_count == 0)
+		{
+			pthread_cond_wait(&net_send_work_cv, &net_send_mutex);
 		}
 
+		if (net_send_count == 0)
 		{
-			std::lock_guard<std::mutex> lock(net_send_direct_mutex);
-			NET_SendPacketDirect(job.sock, (int)job.data.size(), job.data.data(), job.to, true);
+			// stop requested and nothing left to drain
+			pthread_mutex_unlock(&net_send_mutex);
+			break;
 		}
 
-		net_send_cv.notify_all();
+		job = net_send_queue[net_send_head];
+		net_send_head = (net_send_head + 1) % NET_SEND_QUEUE_LIMIT;
+		net_send_count--;
+		pthread_cond_signal(&net_send_space_cv);
+		pthread_mutex_unlock(&net_send_mutex);
+
+		pthread_mutex_lock(&net_send_direct_mutex);
+		NET_SendPacketDirect(job.sock, job.length, job.data, job.to, true);
+		pthread_mutex_unlock(&net_send_direct_mutex);
+
+		free(job.data);
 	}
+
+	return NULL;
 }
 
 static void NET_StartSendThread()
 {
-	if (net_send_thread_started.exchange(true))
+	if (net_send_thread_started)
 		return;
 
-	net_send_stop.store(false);
-	net_send_thread = std::thread(NET_SendThreadLoop);
+	net_send_stop = false;
+	net_send_head = 0;
+	net_send_tail = 0;
+	net_send_count = 0;
+	net_send_fatal_error = 0;
+
+	if (pthread_create(&net_send_thread, NULL, NET_SendThreadLoop, NULL) != 0)
+	{
+		Con_Printf("WARNING: could not start network send thread\n");
+		return;
+	}
+
+	net_send_thread_started = true;
 }
 
 static void NET_StopSendThread()
 {
-	if (!net_send_thread_started.exchange(false))
+	if (!net_send_thread_started)
 		return;
 
+	pthread_mutex_lock(&net_send_mutex);
+	net_send_stop = true;
+	pthread_cond_broadcast(&net_send_work_cv);
+	pthread_cond_broadcast(&net_send_space_cv);
+	pthread_mutex_unlock(&net_send_mutex);
+
+	pthread_join(net_send_thread, NULL);
+
+	net_send_thread_started = false;
+
+	// the worker drains the queue before exiting, free anything left behind
+	pthread_mutex_lock(&net_send_mutex);
+	while (net_send_count > 0)
 	{
-		std::lock_guard<std::mutex> lock(net_send_mutex);
-		net_send_stop.store(true);
+		free(net_send_queue[net_send_head].data);
+		net_send_head = (net_send_head + 1) % NET_SEND_QUEUE_LIMIT;
+		net_send_count--;
 	}
-	net_send_cv.notify_all();
-
-	if (net_send_thread.joinable())
-		net_send_thread.join();
-
-	std::lock_guard<std::mutex> lock(net_send_mutex);
-	net_send_queue.clear();
+	pthread_mutex_unlock(&net_send_mutex);
 }
+#else // _WIN32
+static void NET_StartSendThread() {}
+static void NET_StopSendThread() {}
+#endif // _WIN32
 
 static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker)
 {
@@ -1497,8 +1556,12 @@ static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const ne
 #endif // _WIN32
 	else
 	{
-		net_send_fatal_error.store(-1);
+#ifndef _WIN32
+		NET_SetSendFatalError(-1);
 		return;
+#else
+		Sys_Error("%s: bad address type", __func__);
+#endif
 	}
 
 	struct sockaddr addr;
@@ -1539,9 +1602,11 @@ static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const ne
 			}
 			else
 			{
+#ifndef _WIN32
 				if (fromWorker)
-					net_send_fatal_error.store(err);
+					NET_SetSendFatalError(err);
 				else
+#endif
 					Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
 			}
 		}
@@ -1556,7 +1621,8 @@ void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
 		return;
 	}
 
-	int fatal = net_send_fatal_error.exchange(0);
+#ifndef _WIN32
+	int fatal = NET_TakeSendFatalError();
 	if (fatal)
 	{
 		if (fatal == -1)
@@ -1565,29 +1631,44 @@ void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
 		Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(fatal));
 	}
 
-	if (sv_mt_sendthread.value != 0.0f && net_send_thread_started.load())
+	if (sv_mt_sendthread.value != 0.0f && net_send_thread_started)
 	{
 		net_send_job_t job;
 		job.sock = sock;
 		job.to = to;
-		job.data.assign((byte *)data, (byte *)data + length);
-
-		std::unique_lock<std::mutex> lock(net_send_mutex);
-		net_send_cv.wait(lock, [] {
-			return net_send_stop.load() || net_send_queue.size() < NET_SEND_QUEUE_LIMIT;
-		});
-
-		if (!net_send_stop.load())
+		job.length = length;
+		job.data = (unsigned char *)malloc(length);
+		if (job.data)
 		{
-			net_send_queue.push_back(std::move(job));
-			lock.unlock();
-			net_send_cv.notify_all();
-			return;
+			Q_memcpy(job.data, data, length);
+
+			pthread_mutex_lock(&net_send_mutex);
+			while (!net_send_stop && net_send_count >= NET_SEND_QUEUE_LIMIT)
+			{
+				pthread_cond_wait(&net_send_space_cv, &net_send_mutex);
+			}
+
+			if (!net_send_stop)
+			{
+				net_send_queue[net_send_tail] = job;
+				net_send_tail = (net_send_tail + 1) % NET_SEND_QUEUE_LIMIT;
+				net_send_count++;
+				pthread_mutex_unlock(&net_send_mutex);
+				pthread_cond_signal(&net_send_work_cv);
+				return;
+			}
+
+			pthread_mutex_unlock(&net_send_mutex);
+			free(job.data);
 		}
 	}
 
-	std::lock_guard<std::mutex> lock(net_send_direct_mutex);
+	pthread_mutex_lock(&net_send_direct_mutex);
 	NET_SendPacketDirect(sock, length, data, to, false);
+	pthread_mutex_unlock(&net_send_direct_mutex);
+#else
+	NET_SendPacketDirect(sock, length, data, to, false);
+#endif // _WIN32
 }
 
 
