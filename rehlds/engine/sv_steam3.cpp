@@ -282,9 +282,10 @@ void CSteam3Server::Activate()
 		if (m_bLanOnly)
 			eSMode = eServerModeNoAuthentication;
 
-		gamePort = (int)iphostport.value;
-		if (gamePort == 0)
-			gamePort = (int)hostport.value;
+		// Option B: the game port is hardcoded to 27015 so Steam registers the
+		// server on the same port the engine binds in NET_OpenIP().
+		gamePort = 27015;
+		Con_Printf("Steam: game server port forced to %d\n", gamePort);
 
 		int nAppId = GetGameAppID();
 		if (nAppId > 0 && g_pcls.state == ca_dedicated)

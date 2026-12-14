@@ -1956,17 +1956,18 @@ void NET_OpenIP()
 
 	if (ip_sockets[NS_SERVER] == INV_SOCK)
 	{
-		int port = (int)iphostport.value;
+		// Option B: the server port is hardcoded to 27015. All port cvars and
+		// launcher arguments are ignored so the bind port can never change.
+		// Values seen here are printed for diagnostics only.
+		int port = 27015;
 
-		if (!NET_CheckPort(port))
-		{
-			port = (int)hostport.value;
-			if (!NET_CheckPort(port))
-			{
-				port = (int)defport.value;
-				hostport.value = defport.value;
-			}
-		}
+		Con_Printf("NET: server port forced to %d (ip_hostport=%.0f hostport=%.0f port=%.0f)\n",
+			port, iphostport.value, hostport.value, defport.value);
+
+		Cvar_DirectSet(&iphostport, "0");
+		Cvar_DirectSet(&hostport, "27015");
+		Cvar_DirectSet(&defport, "27015");
+
 		ip_sockets[NS_SERVER] = NET_IPSocket(ipname.string, port, FALSE);
 
 		if (ip_sockets[NS_SERVER] == INV_SOCK && dedicated)
@@ -2363,10 +2364,8 @@ void NET_Init()
 	if (COM_CheckParm("-noip"))
 		noip = TRUE;
 
-	// Option A: ignore the launcher's -port so the server uses the "port"
-	// cvar (default 27015). Remove this block to restore stock -port handling.
-	if (COM_CheckParm("-port"))
-		Con_Printf("Ignoring -port from command line; using the port cvar (default 27015).\n");
+	// Option B: the server port is hardcoded to 27015 in NET_OpenIP(), so the
+	// launcher's -port argument is intentionally not applied here.
 
 	int clockwindow_ = COM_CheckParm("-clockwindow");
 	if (clockwindow_)
