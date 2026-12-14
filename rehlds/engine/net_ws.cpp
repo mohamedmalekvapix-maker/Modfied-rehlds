@@ -28,6 +28,7 @@
 
 #include "precompiled.h"
 #include "mt_mapload.h"
+#include "forced_port.h"
 
 #ifndef _WIN32
 #include <pthread.h>
@@ -1956,17 +1957,21 @@ void NET_OpenIP()
 
 	if (ip_sockets[NS_SERVER] == INV_SOCK)
 	{
-		// Option B: the server port is hardcoded to 27015. All port cvars and
-		// launcher arguments are ignored so the bind port can never change.
+		// Option B: the server port is pinned at compile time. All port cvars
+		// and launcher arguments are ignored so the bind port can never
+		// change. The default build pins 27015; a build made with
+		// -DSV_FORCED_PORT=27016 runs a test server on the same IP.
 		// Values seen here are printed for diagnostics only.
-		int port = 27015;
+		int port = SV_FORCED_PORT;
 
 		Con_Printf("NET: server port forced to %d (ip_hostport=%.0f hostport=%.0f port=%.0f)\n",
 			port, iphostport.value, hostport.value, defport.value);
 
+		char portString[16];
+		Q_snprintf(portString, sizeof(portString), "%d", port);
 		Cvar_DirectSet(&iphostport, "0");
-		Cvar_DirectSet(&hostport, "27015");
-		Cvar_DirectSet(&defport, "27015");
+		Cvar_DirectSet(&hostport, portString);
+		Cvar_DirectSet(&defport, portString);
 
 		ip_sockets[NS_SERVER] = NET_IPSocket(ipname.string, port, FALSE);
 
@@ -2364,8 +2369,8 @@ void NET_Init()
 	if (COM_CheckParm("-noip"))
 		noip = TRUE;
 
-	// Option B: the server port is hardcoded to 27015 in NET_OpenIP(), so the
-	// launcher's -port argument is intentionally not applied here.
+	// Option B: the server port is pinned by SV_FORCED_PORT in NET_OpenIP(),
+	// so the launcher's -port argument is intentionally not applied here.
 
 	int clockwindow_ = COM_CheckParm("-clockwindow");
 	if (clockwindow_)

@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "forced_port.h"
 
 void CSteam3Server::OnGSPolicyResponse(GSPolicyResponse_t *pPolicyResponse)
 {
@@ -282,9 +283,9 @@ void CSteam3Server::Activate()
 		if (m_bLanOnly)
 			eSMode = eServerModeNoAuthentication;
 
-		// Option B: the game port is hardcoded to 27015 so Steam registers the
+		// Option B: the game port follows SV_FORCED_PORT so Steam registers the
 		// server on the same port the engine binds in NET_OpenIP().
-		gamePort = 27015;
+		gamePort = SV_FORCED_PORT;
 		Con_Printf("Steam: game server port forced to %d\n", gamePort);
 
 		int nAppId = GetGameAppID();

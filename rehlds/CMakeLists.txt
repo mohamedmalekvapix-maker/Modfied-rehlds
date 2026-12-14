@@ -32,7 +32,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_SHARED_LIBRARY_CXX_FLAGS "")
 set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "")
 
-set(COMPILE_FLAGS "-m32 -U_FORTIFY_SOURCE -DFORTIFY_SOURCE=0")
+# Option B pins the server bind/Steam port at compile time. The default build
+# targets 27015; pass -DSV_FORCED_PORT=27016 to build an engine for a second
+# server on the same IP.
+set(SV_FORCED_PORT "27015" CACHE STRING "Game port pinned by this engine build")
+set(COMPILE_FLAGS "-m32 -U_FORTIFY_SOURCE -DFORTIFY_SOURCE=0 -DSV_FORCED_PORT=${SV_FORCED_PORT}")
 set(LINK_FLAGS "-m32")
 
 set(COMPILE_FLAGS "${COMPILE_FLAGS} -Wall -fno-rtti -fno-exceptions -fno-strict-aliasing -fno-strict-overflow")

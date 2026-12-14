@@ -71,6 +71,20 @@ jobs:
           echo "--- engine TLS relocations ---"
           readelf -rW dist/engine_i486.so | grep -i tls | awk '{print $3}' | sort | uniq -c || true
 
+      - name: Build second engine pinned to port 27016
+        run: |
+          cmake -B build-27016 -DCMAKE_BUILD_TYPE=Release -DSV_FORCED_PORT=27016
+          grep SV_FORCED_PORT build-27016/CMakeCache.txt
+          cmake --build build-27016 --target engine -j"$(nproc)"
+          cp build-27016/rehlds/engine_i486.so dist/engine_i486_test27016.so
+          file dist/engine_i486_test27016.so
+          echo "--- test engine PT_TLS ---"
+          readelf -lW dist/engine_i486_test27016.so | grep TLS || true
+          if cmp -s dist/engine_i486.so dist/engine_i486_test27016.so; then
+            echo "ERROR: test engine is identical to the production engine"
+            exit 1
+          fi
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
