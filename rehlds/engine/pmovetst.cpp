@@ -28,10 +28,10 @@
 
 #include "precompiled.h"
 
-int g_contentsresult;
-hull_t box_hull_0;
+RH_TLS int g_contentsresult;
+RH_TLS hull_t box_hull_0;
 box_clipnodes_t box_clipnodes_0;
-box_planes_t box_planes_0;
+RH_TLS box_planes_t box_planes_0;
 
 float EXT_FUNC PM_TraceModel(physent_t *pEnt, vec_t *start, vec_t *end, trace_t *trace)
 {
@@ -72,7 +72,9 @@ int EXT_FUNC PM_GetModelType(struct model_s *mod)
 	return mod->type;
 }
 
-void PM_InitBoxHull(void)
+// Initializes the thread-local box hull and planes. The clipnodes are
+// immutable after startup and shared between all threads.
+static void PM_InitBoxHullLocal(void)
 {
 	box_hull_0.clipnodes = &box_clipnodes_0[0];
 	box_hull_0.planes = &box_planes_0[0];
@@ -81,17 +83,32 @@ void PM_InitBoxHull(void)
 
 	for (int i = 0; i < 6; i++)
 	{
-		int side = i & 1;
-		box_clipnodes_0[i].planenum = i;
-		box_clipnodes_0[i].children[side] = -1;
-		box_clipnodes_0[i].children[side ^ 1] = (i != 5) ? i + 1 : CONTENTS_SOLID;
 		box_planes_0[i].type = i >> 1;
+		box_planes_0[i].normal[0] = 0.0f;
+		box_planes_0[i].normal[1] = 0.0f;
+		box_planes_0[i].normal[2] = 0.0f;
 		box_planes_0[i].normal[i >> 1] = 1.0f;
 	}
 }
 
+void PM_InitBoxHull(void)
+{
+	for (int i = 0; i < 6; i++)
+	{
+		int side = i & 1;
+		box_clipnodes_0[i].planenum = i;
+		box_clipnodes_0[i].children[side] = -1;
+		box_clipnodes_0[i].children[side ^ 1] = (i != 5) ? i + 1 : CONTENTS_SOLID;
+	}
+
+	PM_InitBoxHullLocal();
+}
+
 hull_t *PM_HullForBox(vec_t *mins, vec_t *maxs)
 {
+	// Worker threads never run PM_Init, so rebuild the local hull every time.
+	PM_InitBoxHullLocal();
+
 	box_planes_0[0].dist = maxs[0];
 	box_planes_0[1].dist = mins[0];
 	box_planes_0[2].dist = maxs[1];
@@ -219,6 +236,10 @@ hull_t *PM_HullForStudioModel(model_t *pModel, vec_t *offset, float frame, int s
 {
 	vec3_t size;
 
+	// Keep the shared studio hull scratch buffers stable until the trace that
+	// uses the returned hull has finished. The caller unlocks.
+	R_StudioHullLock();
+
 	size[0] = player_maxs[pmove->usehull][0] - player_mins[pmove->usehull][0];
 	size[1] = player_maxs[pmove->usehull][1] - player_mins[pmove->usehull][1];
 	size[2] = player_maxs[pmove->usehull][2] - player_mins[pmove->usehull][2];
@@ -276,6 +297,7 @@ int _PM_TestPlayerPosition(vec_t *pos, pmtrace_t *ptrace, int(*pfnIgnore)(physen
 
 	for (int i = 0; i < pmove->numphysent; i++)
 	{
+		bool studioLocked = false;
 		physent_t *pe = &pmove->physents[i];
 		if (pfnIgnore && pfnIgnore(pe))
 			continue;
@@ -297,6 +319,7 @@ int _PM_TestPlayerPosition(vec_t *pos, pmtrace_t *ptrace, int(*pfnIgnore)(physen
 			if (pe->studiomodel && pe->studiomodel->type == mod_studio && ((pe->studiomodel->flags & STUDIO_TRACE_HITBOX) || pmove->usehull == 2))
 			{
 				hull = PM_HullForStudioModel(pe->studiomodel, offset, pe->frame, pe->sequence, pe->angles, pe->origin, pe->controller, pe->blending, &numhulls);
+				studioLocked = true;
 			}
 			else
 			{
@@ -328,15 +351,26 @@ int _PM_TestPlayerPosition(vec_t *pos, pmtrace_t *ptrace, int(*pfnIgnore)(physen
 			{
 				g_contentsresult = PM_HullPointContents(&hull[j], hull[j].firstclipnode, test);
 				if (g_contentsresult == CONTENTS_SOLID)
+				{
+					if (studioLocked)
+						R_StudioHullUnlock();
 					return i;
+				}
 			}
 		}
 		else
 		{
 			g_contentsresult = PM_HullPointContents(hull, hull->firstclipnode, test);
 			if (g_contentsresult == CONTENTS_SOLID)
+			{
+				if (studioLocked)
+					R_StudioHullUnlock();
 				return i;
+			}
 		}
+
+		if (studioLocked)
+			R_StudioHullUnlock();
 	}
 
 	return -1;
@@ -377,6 +411,7 @@ pmtrace_t _PM_PlayerTrace(vec_t *start, vec_t *end, int traceFlags, int numphyse
 
 	for (int i = 0; i < numphysent; i++)
 	{
+		bool studioLocked = false;
 		physent_t* pe = &physents[i];
 		if (i > 0 && (traceFlags & PM_WORLD_ONLY))
 			break;
@@ -436,6 +471,7 @@ pmtrace_t _PM_PlayerTrace(vec_t *start, vec_t *end, int traceFlags, int numphyse
 				if (pe->studiomodel->type == mod_studio && (pe->studiomodel->flags & STUDIO_TRACE_HITBOX || (pmove->usehull == 2 && !(traceFlags & PM_STUDIO_BOX))))
 				{
 					hull = PM_HullForStudioModel(pe->studiomodel, offset, pe->frame, pe->sequence, pe->angles, pe->origin, pe->controller, pe->blending, &pNumHulls);
+					studioLocked = true;
 				}
 			}
 
@@ -550,6 +586,9 @@ pmtrace_t _PM_PlayerTrace(vec_t *start, vec_t *end, int traceFlags, int numphyse
 			Q_memcpy(&trace, &total, sizeof(trace));
 			trace.ent = i;
 		}
+
+		if (studioLocked)
+			R_StudioHullUnlock();
 	}
 
 	return trace;
@@ -570,7 +609,7 @@ pmtrace_t EXT_FUNC PM_PlayerTraceEx(vec_t *start, vec_t *end, int traceFlags, in
 struct pmtrace_s* EXT_FUNC PM_TraceLine(float *start, float *end, int flags, int usehull, int ignore_pe)
 {
 	int oldhull;
-	static pmtrace_t tr;
+	static RH_TLS pmtrace_t tr;
 
 #ifndef SWDS
 	g_engdstAddrs.PM_TraceLine(&start, &end, &flags, &usehull, &ignore_pe);
@@ -594,7 +633,7 @@ struct pmtrace_s* EXT_FUNC PM_TraceLine(float *start, float *end, int flags, int
 struct pmtrace_s* EXT_FUNC PM_TraceLineEx(float *start, float *end, int flags, int usehull, int(*pfnIgnore)(physent_t *))
 {
 	int oldhull;
-	static pmtrace_t tr;
+	static RH_TLS pmtrace_t tr;
 
 	oldhull = pmove->usehull;
 	pmove->usehull = usehull;

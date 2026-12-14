@@ -35,6 +35,22 @@
 #include "osconfig.h"
 #include "mathlib.h"
 
+// Thread-local storage helper.
+//
+// The ReHLDS engine and the game DLL are built as non-PIC 32-bit shared
+// objects, so the compiler default (local-exec) cannot be used for a module
+// that is dlopen'ed. initial-exec keeps accesses fast and only needs a few
+// bytes of the loader's static TLS surplus (pmove is a single pointer).
+#ifndef RH_TLS
+#if defined(_MSC_VER)
+#define RH_TLS __declspec(thread)
+#elif defined(__GNUC__)
+#define RH_TLS __thread __attribute__((tls_model("initial-exec")))
+#else
+#define RH_TLS
+#endif
+#endif
+
 // Has no references on server side.
 #define NOXREF
 // Function body is not implemented.

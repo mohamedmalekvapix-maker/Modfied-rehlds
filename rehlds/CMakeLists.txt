@@ -123,6 +123,7 @@ set(ENGINE_SRCS
 	engine/sv_phys.cpp
 	engine/sv_move.cpp
 	engine/sv_pmove.cpp
+	engine/sv_mt_pmove.cpp
 	engine/sv_log.cpp
 	engine/sv_remoteaccess.cpp
 	engine/sv_steam3.cpp

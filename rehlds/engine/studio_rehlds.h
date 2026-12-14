@@ -79,6 +79,11 @@ mstudioanim_t *R_GetAnim(model_t *psubmodel, mstudioseqdesc_t *pseqdesc);
 void SV_StudioSetupBones(model_t *pModel, float frame, int sequence, const vec_t *angles, const vec_t *origin, const unsigned char *pcontroller, const unsigned char *pblending, int iBone, const edict_t *edict);
 void SV_SetStudioHullPlane(mplane_t *pplane, int iBone, int k, float dist);
 hull_t *R_StudioHull(model_t *pModel, float frame, int sequence, const vec_t *angles, const vec_t *origin, const vec_t *size, const unsigned char *pcontroller, const unsigned char *pblending, int *pNumHulls, const edict_t *pEdict, int bSkipShield);
+
+// R_StudioHull writes to shared scratch buffers and calls into the game DLL
+// bone setup, so a hull and every trace made against it must be serialized.
+void R_StudioHullLock();
+void R_StudioHullUnlock();
 int SV_HitgroupForStudioHull(int index);
 void R_InitStudioCache();
 void R_FlushStudioCache();

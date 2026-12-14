@@ -27,14 +27,30 @@
 */
 
 #include "precompiled.h"
+#include "sv_mt_pmove.h"
 
 void EXT_FUNC PM_SV_PlaybackEventFull(int flags, int clientindex, unsigned short eventindex, float delay, float *origin, float *angles, float fparam1, float fparam2, int iparam1, int iparam2, int bparam1, int bparam2)
 {
+	sv_mt_pm_job_s *job = SV_MT_PM_CurrentJob();
+	if (job)
+	{
+		SV_MT_PM_QueueEvent(job, flags, clientindex, eventindex, delay, origin, angles,
+			fparam1, fparam2, iparam1, iparam2, bparam1, bparam2);
+		return;
+	}
+
 	EV_SV_Playback(flags | FEV_NOTHOST, clientindex, eventindex, delay, origin, angles, fparam1, fparam2, iparam1, iparam2, bparam1, bparam2);
 }
 
 void EXT_FUNC PM_SV_PlaySound(int channel, const char  *sample, float volume, float attenuation, int fFlags, int pitch)
 {
+	sv_mt_pm_job_s *job = SV_MT_PM_CurrentJob();
+	if (job)
+	{
+		SV_MT_PM_QueueSound(job, channel, sample, volume, attenuation, fFlags, pitch);
+		return;
+	}
+
 	SV_StartSound(1, host_client->edict, channel, sample, (int)(volume * 255.0), attenuation, fFlags, pitch);
 }
 

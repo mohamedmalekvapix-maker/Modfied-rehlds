@@ -1,0 +1,49 @@
+diff --git a/regamedll/pm_shared/pm_shared.cpp b/regamedll/pm_shared/pm_shared.cpp
+index 846b410..78a378b 100644
+--- a/regamedll/pm_shared/pm_shared.cpp
++++ b/regamedll/pm_shared/pm_shared.cpp
+@@ -9,11 +9,11 @@ int pm_gcTextures = 0;
+ char pm_grgszTextureName[MAX_TEXTURES][MAX_TEXTURENAME_LENGHT];
+ char pm_grgchTextureType[MAX_TEXTURES];
+ 
+-playermove_t *pmove = nullptr;
+-BOOL g_onladder = FALSE;
++PM_TLS playermove_t *pmove = nullptr;
++PM_TLS BOOL g_onladder = FALSE;
+ 
+ #ifdef REGAMEDLL_API
+-static CCSPlayer *pmoveplayer = nullptr;
++static PM_TLS CCSPlayer *pmoveplayer = nullptr;
+ #endif
+ 
+ #ifdef CLIENT_DLL
+@@ -170,7 +170,7 @@ LINK_HOOK_VOID_CHAIN(PM_PlayStepSound, (int step, float fvol), step, fvol)
+ 
+ void EXT_FUNC __API_HOOK(PM_PlayStepSound)(int step, float fvol)
+ {
+-	static int iSkipStep = 0;
++	static PM_TLS int iSkipStep = 0;
+ 	int irand;
+ 
+ 	pmove->iStepLeft = !pmove->iStepLeft;
+diff --git a/regamedll/pm_shared/pm_shared.h b/regamedll/pm_shared/pm_shared.h
+index 50550c6..c709c43 100644
+--- a/regamedll/pm_shared/pm_shared.h
++++ b/regamedll/pm_shared/pm_shared.h
+@@ -98,4 +98,14 @@ void PM_AirMove(int playerIndex = 0);
+ 
+ const char *PM_ServerVersion();
+ 
+-extern struct playermove_s *pmove;
++// PM_Move can be evaluated concurrently on several engine worker threads,
++// so the per-call movement state must be thread-local.
++#if defined(_WIN32)
++#define PM_TLS __declspec(thread)
++#elif defined(__GNUC__)
++#define PM_TLS __thread __attribute__((tls_model("initial-exec")))
++#else
++#define PM_TLS
++#endif
++
++extern PM_TLS struct playermove_s *pmove;
+\ No newline at end of file

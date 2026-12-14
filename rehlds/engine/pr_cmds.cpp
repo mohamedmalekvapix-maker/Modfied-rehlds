@@ -27,7 +27,20 @@
 */
 
 #include "precompiled.h"
+#include "sv_mt_pmove.h"
 #include "mt_mapload.h"
+
+#ifndef _WIN32
+#include <pthread.h>
+// PM_Move can run on several worker threads at once; the shared Park-Miller
+// generator state (idum/iy/iv) must not be mutated concurrently.
+static pthread_mutex_t s_random_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define RH_RANDOM_LOCK()	pthread_mutex_lock(&s_random_mutex)
+#define RH_RANDOM_UNLOCK()	pthread_mutex_unlock(&s_random_mutex)
+#else
+#define RH_RANDOM_LOCK()	((void)0)
+#define RH_RANDOM_UNLOCK()	((void)0)
+#endif
 
 vec_t gHullMins[4][3] = {
 		{ 0.0f,   0.0f,   0.0f },
@@ -2044,6 +2057,15 @@ void EXT_FUNC PF_RunPlayerMove_I(edict_t *fakeclient, const float *viewangles, f
 	client_t *old;
 	int entnum;
 
+	// A game DLL hook must not run a complete serial command from inside a
+	// worker PM_Move: other clients are being simulated concurrently.
+	if (SV_MT_PM_CurrentJob() != NULL)
+		return;
+
+	// This synthetic command runs through the serial SV_RunCmd below; make
+	// sure previously queued movement has been simulated first.
+	SV_MT_PM_Flush();
+
 	oldclient = sv_player;
 	old = host_client;
 	entnum = NUM_FOR_EDICT(fakeclient);
@@ -2550,7 +2572,9 @@ float EXT_FUNC RandomFloat(float flLow, float flHigh)
 	g_engdstAddrs.pfnRandomFloat(&flLow, &flHigh);
 #endif
 
+	RH_RANDOM_LOCK();
 	float fl = fran1(); // float in [0,1)
+	RH_RANDOM_UNLOCK();
 	return (fl * (flHigh - flLow)) + flLow; // float in [low,high)
 }
 
@@ -2579,7 +2603,9 @@ int32 EXT_FUNC RandomLong(int32 lLow, int32 lHigh)
 	maxAcceptable = MAX_RANDOM_RANGE - ((MAX_RANDOM_RANGE + 1) % x);
 	do
 	{
+		RH_RANDOM_LOCK();
 		n = ran1();
+		RH_RANDOM_UNLOCK();
 	} while (n > maxAcceptable);
 
 	return lLow + (n % x);

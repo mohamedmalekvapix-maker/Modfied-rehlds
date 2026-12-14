@@ -69,6 +69,25 @@ sv_blending_interface_t svBlending = { 1, SV_StudioSetupBones };
 sv_blending_interface_t *g_pSvBlendingAPI = &svBlending;
 server_studio_api_t server_studio_api = { Mem_Calloc, Cache_Check, COM_LoadCacheFile, Mod_Extradata };
 
+#ifndef _WIN32
+#include <pthread.h>
+static pthread_mutex_t s_studio_hull_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+void R_StudioHullLock()
+{
+#ifndef _WIN32
+	pthread_mutex_lock(&s_studio_hull_mutex);
+#endif
+}
+
+void R_StudioHullUnlock()
+{
+#ifndef _WIN32
+	pthread_mutex_unlock(&s_studio_hull_mutex);
+#endif
+}
+
 void SV_InitStudioHull()
 {
 	if (studio_hull[0].planes)

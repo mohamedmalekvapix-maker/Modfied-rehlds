@@ -66,6 +66,10 @@ jobs:
           cp build/rehlds/filesystem/FileSystem_Stdio/filesystem_stdio.so dist/ || true
           file dist/engine_i486.so
           file dist/hlds_linux
+          echo "--- engine PT_TLS (memsz must fit glibc static TLS surplus) ---"
+          readelf -lW dist/engine_i486.so | grep TLS || true
+          echo "--- engine TLS relocations ---"
+          readelf -rW dist/engine_i486.so | grep -i tls | awk '{print $3}' | sort | uniq -c || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

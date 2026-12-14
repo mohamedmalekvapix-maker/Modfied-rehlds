@@ -41,6 +41,16 @@ jobs:
       - name: Configure git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE/regamedll"
 
+      - name: Checkout engine patch source
+        uses: actions/checkout@v4
+        with:
+          path: engine-src
+
+      - name: Apply thread-local movement patch
+        run: |
+          git -C regamedll apply --whitespace=nowarn \
+            "$GITHUB_WORKSPACE/engine-src/patches/regamedll-pm-tls.patch"
+
       - name: Configure
         working-directory: regamedll
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -59,6 +69,10 @@ jobs:
           readelf -sV build/regamedll/cs.so \
             | sed -n 's/.*@\(GLIBCXX\|GLIBC\|CXXABI\)_//p' \
             | sort -u -V | tail -20 || true
+          echo "--- game DLL PT_TLS ---"
+          readelf -lW build/regamedll/cs.so | grep TLS || true
+          echo "--- game DLL TLS relocations ---"
+          readelf -rW build/regamedll/cs.so | grep -i tls | awk '{print $3}' | sort | uniq -c || true
 
       - name: Package
         run: |

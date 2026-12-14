@@ -38,7 +38,7 @@ extern cvar_t pm_showclip;
 extern vec3_t player_mins[MAX_MAP_HULLS];
 extern vec3_t player_maxs[MAX_MAP_HULLS];
 
-extern playermove_t *pmove;
+extern RH_TLS playermove_t *pmove;
 extern movevars_t sv_movevars;
 
 qboolean PM_AddToTouched(pmtrace_t tr, vec_t *impactvelocity);

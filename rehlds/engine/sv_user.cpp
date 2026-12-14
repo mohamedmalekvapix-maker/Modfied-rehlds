@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "sv_mt_pmove.h"
 
 sv_adjusted_positions_t truepositions[MAX_CLIENTS];
 qboolean g_balreadymoved;
@@ -1495,8 +1496,657 @@ void SV_RestoreMove(client_t *_host_client)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Parallel PM_Move scheduler
+//
+// Commands parsed by SV_ParseMove are queued per client instead of running
+// immediately. At a safe point (end of SV_ReadPackets, or before a string
+// command) the scheduler prepares one command per client serially, runs all
+// pfnPM_Move calls in parallel, then finishes every command serially.
+// ---------------------------------------------------------------------------
+
+#define SV_MT_PM_MAX_QUEUE 128
+
+enum sv_mt_pm_entry_type_e
+{
+	SV_MT_PM_ENTRY_CMD = 0,
+	SV_MT_PM_ENTRY_FINALIZE
+};
+
+struct sv_mt_pm_queued_cmd_s
+{
+	int type;
+	usercmd_t cmd;
+	int random_seed;
+	qboolean fNetCmd;
+	qboolean fChopped;
+	bool has_lastcmd;
+	usercmd_t lastcmd;
+	int frame_index;		// client frame at parse time, for the finalize marker
+};
+
+static bool s_mtpm_in_flush;
+static sv_mt_pm_queued_cmd_s s_mtpm_queue[MAX_CLIENTS][SV_MT_PM_MAX_QUEUE];
+static int s_mtpm_head[MAX_CLIENTS];
+static int s_mtpm_count[MAX_CLIENTS];
+static playermove_t s_mtpm_pm[MAX_CLIENTS];
+static bool s_mtpm_pm_init[MAX_CLIENTS];
+static sv_mt_pm_job_s s_mtpm_jobs[MAX_CLIENTS];
+static sv_mt_pm_job_s *s_mtpm_job_ptrs[MAX_CLIENTS];
+
+double sv_mt_pm_profile_prepare;
+double sv_mt_pm_profile_pmove;
+double sv_mt_pm_profile_finish;
+double sv_mt_pm_profile_impacts;
+double sv_mt_pm_profile_post;
+int sv_mt_pm_profile_cmds;
+
+static void SV_MT_PM_Enqueue(client_t *cl, const usercmd_t *cmd, int random_seed, qboolean fNetCmd, qboolean fChopped);
+
+static bool SV_MT_PM_PopNext(int idx, sv_mt_pm_queued_cmd_s *out)
+{
+	if (s_mtpm_count[idx] <= 0)
+		return false;
+
+	*out = s_mtpm_queue[idx][s_mtpm_head[idx]];
+	s_mtpm_head[idx] = (s_mtpm_head[idx] + 1) % SV_MT_PM_MAX_QUEUE;
+	s_mtpm_count[idx]--;
+	return true;
+}
+
+static void SV_MT_PM_PushFront(int idx, const sv_mt_pm_queued_cmd_s *cmd)
+{
+	s_mtpm_head[idx] = (s_mtpm_head[idx] + SV_MT_PM_MAX_QUEUE - 1) % SV_MT_PM_MAX_QUEUE;
+	s_mtpm_queue[idx][s_mtpm_head[idx]] = *cmd;
+	s_mtpm_count[idx]++;
+}
+
+// Runs the first half of SV_RunCmd. Returns true when the command is ready to
+// have pfnPM_Move executed on a worker.
+static bool SV_MT_PM_PrepareJob(client_t *cl, const sv_mt_pm_queued_cmd_s *qc, sv_mt_pm_job_s *job)
+{
+#ifdef REHLDS_FIXES
+	// client could disconnect during CheckLimits or game-DLL callbacks
+	if (!cl->connected)
+		return false;
+#endif // REHLDS_FIXES
+
+	if (cl->ignorecmdtime > realtime)
+	{
+		cl->cmdtime = (double)qc->cmd.msec / 1000.0 + cl->cmdtime;
+		return false;
+	}
+
+	cl->ignorecmdtime = 0;
+
+#ifdef REHLDS_FIXES
+	if (qc->fNetCmd			// analyze network packets only
+		&& !qc->fChopped
+		&& !cl->fakeclient)
+	{
+		if (g_UserCmdTimeLimiter.CheckLimits(cl - g_psvs.clients, (usercmd_t *)&qc->cmd))
+			return false;
+	}
+#endif // REHLDS_FIXES
+
+	const int idx = cl - g_psvs.clients;
+
+	if (qc->cmd.msec > 50)
+	{
+		sv_mt_pm_queued_cmd_s half = *qc;
+		half.cmd.msec = (byte)(qc->cmd.msec / 2.0);
+		half.fChopped = TRUE;
+
+		sv_mt_pm_queued_cmd_s second = half;
+		second.cmd.impulse = 0;
+
+		SV_MT_PM_PushFront(idx, &second);
+		SV_MT_PM_PushFront(idx, &half);
+		return false;
+	}
+
+	job->client_index = idx;
+	job->cmd = qc->cmd;
+	job->random_seed = qc->random_seed;
+	job->num_effects = 0;
+
+	playermove_t *pm = &s_mtpm_pm[idx];
+	if (!s_mtpm_pm_init[idx])
+	{
+		PM_Init(pm);
+		s_mtpm_pm_init[idx] = true;
+	}
+	job->pm = pm;
+
+	host_client = cl;
+	sv_player = cl->edict;
+	pmove = pm;
+
+	usercmd_t *ucmd = &job->cmd;
+
+	if (!cl->fakeclient)
+		SV_SetupMove(host_client);
+
+#ifdef REHLDS_FIXES
+	if (sv_usercmd_custom_random_seed.value)
+	{
+		float fltTimeNow = float(Sys_FloatTime() * 1000.0);
+		job->random_seed = *reinterpret_cast<int *>((char *)&fltTimeNow);
+	}
+#endif
+
+	gEntityInterface.pfnCmdStart(sv_player, ucmd, job->random_seed);
+	const float frametime = float(ucmd->msec * 0.001);
+	host_client->svtimebase = frametime + host_client->svtimebase;
+	host_client->cmdtime = ucmd->msec / 1000.0 + host_client->cmdtime;
+	if (ucmd->impulse)
+	{
+		sv_player->v.impulse = ucmd->impulse;
+
+		// Disable fullupdate via impulse 204
+#ifndef REHLDS_FIXES
+		if (ucmd->impulse == 204)
+			SV_ForceFullClientsUpdate();
+#endif // REHLDS_FIXES
+	}
+	sv_player->v.clbasevelocity[0] = 0;
+	sv_player->v.clbasevelocity[1] = 0;
+	sv_player->v.clbasevelocity[2] = 0;
+	sv_player->v.button = ucmd->buttons;
+#ifdef REHLDS_FIXES
+	sv_player->v.light_level = ucmd->lightlevel;
+#endif
+	SV_CheckMovingGround(sv_player, frametime);
+	pmove = pm;
+	pm->oldangles[0] = sv_player->v.v_angle[0];
+	pm->oldangles[1] = sv_player->v.v_angle[1];
+	pm->oldangles[2] = sv_player->v.v_angle[2];
+	if (!sv_player->v.fixangle)
+	{
+		sv_player->v.v_angle[0] = ucmd->viewangles[0];
+		sv_player->v.v_angle[1] = ucmd->viewangles[1];
+		sv_player->v.v_angle[2] = ucmd->viewangles[2];
+	}
+	SV_PlayerRunPreThink(sv_player, (float)host_client->svtimebase);
+	SV_PlayerRunThink(sv_player, frametime, host_client->svtimebase);
+
+	// Game DLL callbacks may have run nested engine commands that changed the
+	// thread-local pmove; rebind to this job before touching it again.
+	pmove = pm;
+
+	if (Length(sv_player->v.basevelocity) > 0.0)
+	{
+		sv_player->v.clbasevelocity[0] = sv_player->v.basevelocity[0];
+		sv_player->v.clbasevelocity[1] = sv_player->v.basevelocity[1];
+		sv_player->v.clbasevelocity[2] = sv_player->v.basevelocity[2];
+	}
+
+	pm->server = TRUE;
+	pm->multiplayer = (g_psvs.maxclients > 1) ? TRUE : FALSE;
+	pm->time = float(1000.0 * host_client->svtimebase);
+	pm->usehull = (sv_player->v.flags & FL_DUCKING) == FL_DUCKING;
+	pm->maxspeed = sv_maxspeed.value;
+	pm->clientmaxspeed = sv_player->v.maxspeed;
+	pm->flDuckTime = (float)sv_player->v.flDuckTime;
+	pm->bInDuck = sv_player->v.bInDuck;
+	pm->flTimeStepSound = sv_player->v.flTimeStepSound;
+	pm->iStepLeft = sv_player->v.iStepLeft;
+	pm->flFallVelocity = sv_player->v.flFallVelocity;
+	pm->flSwimTime = (float)sv_player->v.flSwimTime;
+	pm->oldbuttons = sv_player->v.oldbuttons;
+
+	Q_strncpy(pm->physinfo, host_client->physinfo, sizeof(pm->physinfo) - 1);
+	pm->physinfo[sizeof(pm->physinfo) - 1] = 0;
+
+	pm->velocity[0] = sv_player->v.velocity[0];
+	pm->velocity[1] = sv_player->v.velocity[1];
+	pm->velocity[2] = sv_player->v.velocity[2];
+
+	pm->movedir[0] = sv_player->v.movedir[0];
+	pm->movedir[1] = sv_player->v.movedir[1];
+	pm->movedir[2] = sv_player->v.movedir[2];
+
+	pm->angles[0] = sv_player->v.v_angle[0];
+	pm->angles[1] = sv_player->v.v_angle[1];
+	pm->angles[2] = sv_player->v.v_angle[2];
+
+	pm->basevelocity[0] = sv_player->v.basevelocity[0];
+	pm->basevelocity[1] = sv_player->v.basevelocity[1];
+	pm->basevelocity[2] = sv_player->v.basevelocity[2];
+
+	pm->view_ofs[0] = sv_player->v.view_ofs[0];
+	pm->view_ofs[1] = sv_player->v.view_ofs[1];
+	pm->view_ofs[2] = sv_player->v.view_ofs[2];
+
+	pm->punchangle[0] = sv_player->v.punchangle[0];
+	pm->punchangle[1] = sv_player->v.punchangle[1];
+	pm->punchangle[2] = sv_player->v.punchangle[2];
+
+	pm->deadflag = sv_player->v.deadflag;
+	pm->effects = sv_player->v.effects;
+	pm->gravity = sv_player->v.gravity;
+	pm->friction = sv_player->v.friction;
+	pm->spectator = 0;
+	pm->waterjumptime = sv_player->v.teleport_time;
+
+#ifdef REHLDS_FIXES
+	Q_memcpy(&pm->cmd, ucmd, sizeof(pm->cmd));
+#else
+	Q_memcpy(&pm->cmd, ucmd, sizeof(pm->cmd));
+#endif
+
+	pm->dead = sv_player->v.health <= 0.0;
+	pm->movetype = sv_player->v.movetype;
+	pm->flags = sv_player->v.flags;
+	pm->player_index = NUM_FOR_EDICT(sv_player) - 1;
+
+	pm->iuser1 = sv_player->v.iuser1;
+	pm->iuser2 = sv_player->v.iuser2;
+	pm->iuser3 = sv_player->v.iuser3;
+	pm->iuser4 = sv_player->v.iuser4;
+	pm->fuser1 = sv_player->v.fuser1;
+	pm->fuser2 = sv_player->v.fuser2;
+	pm->fuser3 = sv_player->v.fuser3;
+	pm->fuser4 = sv_player->v.fuser4;
+
+	pm->vuser1[0] = sv_player->v.vuser1[0];
+	pm->vuser1[1] = sv_player->v.vuser1[1];
+	pm->vuser1[2] = sv_player->v.vuser1[2];
+
+	pm->vuser2[0] = sv_player->v.vuser2[0];
+	pm->vuser2[1] = sv_player->v.vuser2[1];
+	pm->vuser2[2] = sv_player->v.vuser2[2];
+
+	pm->vuser3[0] = sv_player->v.vuser3[0];
+	pm->vuser3[1] = sv_player->v.vuser3[1];
+	pm->vuser3[2] = sv_player->v.vuser3[2];
+
+	pm->vuser4[0] = sv_player->v.vuser4[0];
+	pm->vuser4[1] = sv_player->v.vuser4[1];
+	pm->vuser4[2] = sv_player->v.vuser4[2];
+
+	pm->origin[0] = sv_player->v.origin[0];
+	pm->origin[1] = sv_player->v.origin[1];
+	pm->origin[2] = sv_player->v.origin[2];
+
+	SV_AddLinksToPM(sv_areanodes, pm->origin);
+
+	pm->frametime = frametime;
+	pm->runfuncs = TRUE;
+	pm->PM_PlaySound = PM_SV_PlaySound;
+	pm->PM_TraceTexture = PM_SV_TraceTexture;
+	pm->PM_PlaybackEventFull = PM_SV_PlaybackEventFull;
+	pm->movevars = &host_client->movevars;
+
+	job->saved_movevars = *pm->movevars; // preserve current movevars
+	host_client->movevars = sv_movevars; // always use global movevars as a base
+
+	// PM_Move itself only reads the physent snapshot taken above, so the
+	// lag-compensated world can be put back before the parallel phase.
+	if (!cl->fakeclient)
+		SV_RestoreMove(host_client);
+
+	return true;
+}
+
+// Runs the second half of SV_RunCmd on the main thread.
+static void SV_MT_PM_FinishJob(sv_mt_pm_job_s *job)
+{
+	client_t *cl = &g_psvs.clients[job->client_index];
+	edict_t *ent = cl->edict;
+	playermove_t *pm = job->pm;
+	trace_t trace;
+
+	const bool profile = sv_mt_profile.value != 0.0f;
+	const double finishStart = profile ? Sys_FloatTime() : 0.0;
+
+	host_client = cl;
+	sv_player = ent;
+	pmove = pm;
+
+	// Determine whether movevars has changed or not
+	if (!cl->fakeclient && Q_memcmp(&job->saved_movevars, pm->movevars, sizeof(movevars_t)) != 0)
+		SV_WriteMovevarsToClient(&cl->netchan.message, pm->movevars); // sync movevars for the client
+
+	// Replay movement sounds/events before the edict moves, so they keep the
+	// same origin they would have had during a serial PM_Move.
+	SV_MT_PM_ReplayEffects(job);
+
+	if (!cl->fakeclient)
+		SV_SetupMove(host_client);
+
+	sv_player->v.deadflag = pm->deadflag;
+	sv_player->v.effects = pm->effects;
+	sv_player->v.teleport_time = pm->waterjumptime;
+	sv_player->v.waterlevel = pm->waterlevel;
+	sv_player->v.watertype = pm->watertype;
+	sv_player->v.flags = pm->flags;
+	sv_player->v.friction = pm->friction;
+	sv_player->v.movetype = pm->movetype;
+	sv_player->v.maxspeed = pm->clientmaxspeed;
+	sv_player->v.iStepLeft = pm->iStepLeft;
+
+	sv_player->v.view_ofs[0] = pm->view_ofs[0];
+	sv_player->v.view_ofs[1] = pm->view_ofs[1];
+	sv_player->v.view_ofs[2] = pm->view_ofs[2];
+
+	sv_player->v.movedir[0] = pm->movedir[0];
+	sv_player->v.movedir[1] = pm->movedir[1];
+	sv_player->v.movedir[2] = pm->movedir[2];
+
+	sv_player->v.punchangle[0] = pm->punchangle[0];
+	sv_player->v.punchangle[1] = pm->punchangle[1];
+	sv_player->v.punchangle[2] = pm->punchangle[2];
+
+	if (pm->onground == -1)
+	{
+		sv_player->v.flags &= ~FL_ONGROUND;
+	}
+	else
+	{
+		sv_player->v.flags |= FL_ONGROUND;
+		sv_player->v.groundentity = EDICT_NUM(pm->physents[pm->onground].info);
+	}
+
+	sv_player->v.origin[0] = pm->origin[0];
+	sv_player->v.origin[1] = pm->origin[1];
+	sv_player->v.origin[2] = pm->origin[2];
+
+	sv_player->v.velocity[0] = pm->velocity[0];
+	sv_player->v.velocity[1] = pm->velocity[1];
+	sv_player->v.velocity[2] = pm->velocity[2];
+
+	sv_player->v.basevelocity[0] = pm->basevelocity[0];
+	sv_player->v.basevelocity[1] = pm->basevelocity[1];
+	sv_player->v.basevelocity[2] = pm->basevelocity[2];
+
+	if (!sv_player->v.fixangle)
+	{
+		sv_player->v.v_angle[0] = pm->angles[0];
+		sv_player->v.v_angle[1] = pm->angles[1];
+		sv_player->v.v_angle[2] = pm->angles[2];
+		sv_player->v.angles[0] = float(-pm->angles[0] / 3.0);
+		sv_player->v.angles[1] = pm->angles[1];
+		sv_player->v.angles[2] = pm->angles[2];
+	}
+
+	sv_player->v.bInDuck = pm->bInDuck;
+	sv_player->v.flDuckTime = (int)pm->flDuckTime;
+	sv_player->v.flTimeStepSound = pm->flTimeStepSound;
+	sv_player->v.flFallVelocity = pm->flFallVelocity;
+	sv_player->v.flSwimTime = (int)pm->flSwimTime;
+	sv_player->v.oldbuttons = pm->cmd.buttons;
+
+	sv_player->v.iuser1 = pm->iuser1;
+	sv_player->v.iuser2 = pm->iuser2;
+	sv_player->v.iuser3 = pm->iuser3;
+	sv_player->v.iuser4 = pm->iuser4;
+	sv_player->v.fuser1 = pm->fuser1;
+	sv_player->v.fuser2 = pm->fuser2;
+	sv_player->v.fuser3 = pm->fuser3;
+	sv_player->v.fuser4 = pm->fuser4;
+
+	sv_player->v.vuser1[0] = pm->vuser1[0];
+	sv_player->v.vuser1[1] = pm->vuser1[1];
+	sv_player->v.vuser1[2] = pm->vuser1[2];
+
+	sv_player->v.vuser2[0] = pm->vuser2[0];
+	sv_player->v.vuser2[1] = pm->vuser2[1];
+	sv_player->v.vuser2[2] = pm->vuser2[2];
+
+	sv_player->v.vuser3[0] = pm->vuser3[0];
+	sv_player->v.vuser3[1] = pm->vuser3[1];
+	sv_player->v.vuser3[2] = pm->vuser3[2];
+
+	sv_player->v.vuser4[0] = pm->vuser4[0];
+	sv_player->v.vuser4[1] = pm->vuser4[1];
+	sv_player->v.vuser4[2] = pm->vuser4[2];
+
+	SetMinMaxSize(sv_player, player_mins[pm->usehull], player_maxs[pm->usehull], 0);
+
+	double impactStart = profile ? Sys_FloatTime() : 0.0;
+	if (host_client->edict->v.solid)
+	{
+		SV_LinkEdict(sv_player, TRUE);
+		vec3_t vel;
+
+		vel[0] = sv_player->v.velocity[0];
+		vel[1] = sv_player->v.velocity[1];
+		vel[2] = sv_player->v.velocity[2];
+		for (int i = 0; i < pm->numtouch; ++i)
+		{
+			pmtrace_t *tr = &pm->touchindex[i];
+			ent = EDICT_NUM(pm->physents[tr->ent].info);
+			SV_ConvertPMTrace(&trace, tr, ent);
+			sv_player->v.velocity[0] = tr->deltavelocity[0];
+			sv_player->v.velocity[1] = tr->deltavelocity[1];
+			sv_player->v.velocity[2] = tr->deltavelocity[2];
+			SV_Impact(ent, sv_player, &trace);
+		}
+		sv_player->v.velocity[0] = vel[0];
+		sv_player->v.velocity[1] = vel[1];
+		sv_player->v.velocity[2] = vel[2];
+	}
+
+	const double postStart = profile ? Sys_FloatTime() : 0.0;
+
+	gGlobalVariables.time = (float)host_client->svtimebase;
+	gGlobalVariables.frametime = float(pm->cmd.msec * 0.001);
+	gEntityInterface.pfnPlayerPostThink(sv_player);
+	gEntityInterface.pfnCmdEnd(sv_player);
+
+	if (!cl->fakeclient)
+		SV_RestoreMove(host_client);
+
+	if (profile)
+	{
+		const double end = Sys_FloatTime();
+		sv_mt_pm_profile_impacts += postStart - impactStart;
+		sv_mt_pm_profile_post += end - postStart;
+		sv_mt_pm_profile_finish += end - finishStart;
+	}
+}
+
+static void SV_MT_PM_ApplyFinalize(int idx, const sv_mt_pm_queued_cmd_s *entry)
+{
+	client_t *cl = &g_psvs.clients[idx];
+	host_client = cl;
+	sv_player = cl->edict;
+
+#ifdef REHLDS_FIXES
+	// skip if client dropped while executing commands
+	if (!cl->connected)
+		return;
+#endif
+
+	if (entry->has_lastcmd)
+		cl->lastcmd = entry->lastcmd;
+
+	client_frame_t *frame = &cl->frames[entry->frame_index];
+	frame->ping_time -= float(cl->lastcmd.msec * 0.5 / 1000.0);
+	if (frame->ping_time < 0.0)
+		frame->ping_time = 0;
+
+	if (cl->edict->v.animtime > host_frametime + g_psv.time)
+		cl->edict->v.animtime = float(host_frametime + g_psv.time);
+}
+
+static void SV_MT_PM_EnqueueEntry(client_t *cl, const sv_mt_pm_queued_cmd_s *entry)
+{
+	const int idx = cl - g_psvs.clients;
+
+	// A command with msec > 50 is halved while it is prepared, and a full
+	// 255 msec client command splits three times (255 -> 127 -> 63 -> 31).
+	// Each split pops one entry and pushes two back, so keep eight slots free
+	// to make sure the ring can never wrap and overwrite a live entry.
+	if (s_mtpm_count[idx] + 8 > SV_MT_PM_MAX_QUEUE)
+		SV_MT_PM_Flush();
+
+	if (s_mtpm_count[idx] + 8 > SV_MT_PM_MAX_QUEUE)
+	{
+		if (entry->type == SV_MT_PM_ENTRY_FINALIZE)
+		{
+			SV_MT_PM_ApplyFinalize(idx, entry);
+			return;
+		}
+
+		// Still full: fall back to the serial path rather than dropping input.
+		host_client = cl;
+		sv_player = cl->edict;
+		pmove = &g_svmove;
+		SV_RunCmd((usercmd_t *)&entry->cmd, entry->random_seed, entry->fNetCmd, entry->fChopped);
+		return;
+	}
+
+	const int slot = (s_mtpm_head[idx] + s_mtpm_count[idx]) % SV_MT_PM_MAX_QUEUE;
+	s_mtpm_queue[idx][slot] = *entry;
+	s_mtpm_count[idx]++;
+}
+
+static void SV_MT_PM_Enqueue(client_t *cl, const usercmd_t *cmd, int random_seed, qboolean fNetCmd, qboolean fChopped)
+{
+	sv_mt_pm_queued_cmd_s entry;
+	entry.type = SV_MT_PM_ENTRY_CMD;
+	entry.cmd = *cmd;
+	entry.random_seed = random_seed;
+	entry.fNetCmd = fNetCmd;
+	entry.fChopped = fChopped;
+	entry.has_lastcmd = false;
+	Q_memset(&entry.lastcmd, 0, sizeof(entry.lastcmd));
+	entry.frame_index = 0;
+	SV_MT_PM_EnqueueEntry(cl, &entry);
+}
+
+// Queued after the commands of one move message so the lastcmd/ping/animtime
+// update happens at exactly the same point in the per-client command stream
+// as the serial SV_ParseMove, even if two move messages arrive in one frame.
+static void SV_MT_PM_EnqueueFinalize(client_t *cl, const usercmd_t *lastcmd, bool has_lastcmd)
+{
+	sv_mt_pm_queued_cmd_s entry;
+	entry.type = SV_MT_PM_ENTRY_FINALIZE;
+	Q_memset(&entry.cmd, 0, sizeof(entry.cmd));
+	entry.random_seed = 0;
+	entry.fNetCmd = FALSE;
+	entry.fChopped = FALSE;
+	entry.has_lastcmd = has_lastcmd;
+	if (has_lastcmd)
+		entry.lastcmd = *lastcmd;
+	else
+		Q_memset(&entry.lastcmd, 0, sizeof(entry.lastcmd));
+	// Capture the frame now: another packet from this client can advance
+	// incoming_acknowledged before the deferred flush runs.
+	entry.frame_index = SV_UPDATE_MASK & cl->netchan.incoming_acknowledged;
+	SV_MT_PM_EnqueueEntry(cl, &entry);
+}
+
+void SV_MT_PM_Flush(void)
+{
+	if (s_mtpm_in_flush)
+		return;
+
+	bool any = false;
+	for (int i = 0; i < g_psvs.maxclients && !any; i++)
+		any = s_mtpm_count[i] > 0;
+
+	if (!any)
+		return;
+
+	s_mtpm_in_flush = true;
+
+	client_t *savedClient = host_client;
+	edict_t *savedPlayer = sv_player;
+	playermove_t *savedPmove = pmove;
+
+	const bool profile = sv_mt_profile.value != 0.0f;
+
+	if (sv_mt_pmove.value != 0.0f)
+	{
+		for (;;)
+		{
+			const double prepareStart = profile ? Sys_FloatTime() : 0.0;
+			int jobCount = 0;
+
+			for (int i = 0; i < g_psvs.maxclients; i++)
+			{
+				sv_mt_pm_queued_cmd_s qc;
+				while (SV_MT_PM_PopNext(i, &qc))
+				{
+					if (qc.type == SV_MT_PM_ENTRY_FINALIZE)
+					{
+						SV_MT_PM_ApplyFinalize(i, &qc);
+						continue;
+					}
+
+					if (SV_MT_PM_PrepareJob(&g_psvs.clients[i], &qc, &s_mtpm_jobs[i]))
+					{
+						s_mtpm_job_ptrs[jobCount++] = &s_mtpm_jobs[i];
+						break;
+					}
+				}
+			}
+
+			if (jobCount == 0)
+				break;
+
+			if (profile)
+				sv_mt_pm_profile_prepare += Sys_FloatTime() - prepareStart;
+
+			const double moveStart = profile ? Sys_FloatTime() : 0.0;
+			SV_MT_PM_RunJobs(s_mtpm_job_ptrs, jobCount);
+			if (profile)
+			{
+				sv_mt_pm_profile_pmove += Sys_FloatTime() - moveStart;
+				sv_mt_pm_profile_cmds += jobCount;
+			}
+
+			for (int i = 0; i < jobCount; i++)
+				SV_MT_PM_FinishJob(s_mtpm_job_ptrs[i]);
+		}
+	}
+	else
+	{
+		for (int i = 0; i < g_psvs.maxclients; i++)
+		{
+			sv_mt_pm_queued_cmd_s qc;
+			while (SV_MT_PM_PopNext(i, &qc))
+			{
+				if (qc.type == SV_MT_PM_ENTRY_FINALIZE)
+				{
+					SV_MT_PM_ApplyFinalize(i, &qc);
+					continue;
+				}
+
+				host_client = &g_psvs.clients[i];
+				sv_player = host_client->edict;
+				pmove = &g_svmove;
+				SV_RunCmd(&qc.cmd, qc.random_seed, qc.fNetCmd, qc.fChopped);
+			}
+		}
+	}
+
+	host_client = savedClient;
+	sv_player = savedPlayer;
+	pmove = savedPmove;
+	s_mtpm_in_flush = false;
+}
+
+// Drops movement commands left over from a map or server that is being torn
+// down. A fresh map must never execute stale usercmds against new edicts.
+void SV_MT_PM_Reset(void)
+{
+	for (int i = 0; i < MAX_CLIENTS; i++)
+	{
+		s_mtpm_head[i] = 0;
+		s_mtpm_count[i] = 0;
+		s_mtpm_pm_init[i] = false;
+	}
+}
+
 void SV_ParseStringCommand(client_t *pSenderClient)
 {
+	// String commands can depend on the player state, so make sure all
+	// deferred movement has been simulated before running them.
+	SV_MT_PM_Flush();
 	//check string commands rate for this player
 #ifdef REHLDS_FIXES
 	g_StringCommandsRateLimiter.StringCommandIssued(pSenderClient - g_psvs.clients);
@@ -1714,6 +2364,53 @@ void SV_ParseMove(client_t *pSenderClient)
 	sv_player->v.light_level = cmds[0].lightlevel;
 #endif
 	SV_EstablishTimeBase(host_client, cmds, net_drop, numbackup, numcmds);
+
+	if (SV_MT_PM_Enabled())
+	{
+		if (net_drop < 24)
+		{
+			while (net_drop > numbackup)
+			{
+				SV_MT_PM_Enqueue(host_client, &host_client->lastcmd, 0, FALSE, FALSE);
+				net_drop--;
+			}
+
+			while (net_drop > 0)
+			{
+				SV_MT_PM_Enqueue(host_client, &cmds[numcmds + net_drop - 1], host_client->netchan.incoming_sequence - (numcmds + net_drop - 1), TRUE, FALSE);
+				net_drop--;
+			}
+		}
+
+		for (int i = numcmds - 1; i >= 0; i--)
+		{
+			SV_MT_PM_Enqueue(host_client, &cmds[i], host_client->netchan.incoming_sequence - i, TRUE, FALSE);
+		}
+
+		// The lastcmd/ping/animtime update is queued as an ordered marker, so it
+		// is applied only after this message's commands have been simulated.
+		usercmd_t finalcmd;
+		Q_memset(&finalcmd, 0, sizeof(finalcmd));
+		bool has_lastcmd = false;
+#ifdef REHLDS_FIXES
+		if (numcmds)
+		{
+			finalcmd = cmds[numcmds - 1];
+			has_lastcmd = true;
+		}
+		else if (numbackup)
+		{
+			finalcmd = cmds[0];
+			has_lastcmd = true;
+		}
+#else
+		finalcmd = cmds[0];
+		has_lastcmd = true;
+#endif
+		SV_MT_PM_EnqueueFinalize(host_client, &finalcmd, has_lastcmd);
+		return;
+	}
+
 	if (net_drop < 24)
 	{
 		while (net_drop > numbackup)
@@ -1894,6 +2591,11 @@ void SV_ExecuteClientMessage(client_t *cl)
 		int c = MSG_ReadByte();
 		if (c == -1)
 			return;
+
+		// A string command may depend on movement that is still queued for the
+		// parallel PM_Move batch; run the batch first.
+		if (c == clc_stringcmd)
+			SV_MT_PM_Flush();
 
 		g_RehldsHookchains.m_HandleNetCommand.callChain(SV_HandleClientMessage_api, apiClient, c);
 
