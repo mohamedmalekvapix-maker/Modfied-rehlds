@@ -2363,9 +2363,10 @@ void NET_Init()
 	if (COM_CheckParm("-noip"))
 		noip = TRUE;
 
-	int port = COM_CheckParm("-port");
-	if (port)
-		Cvar_SetValue("hostport", Q_atof(com_argv[port + 1]));
+	// Option A: ignore the launcher's -port so the server uses the "port"
+	// cvar (default 27015). Remove this block to restore stock -port handling.
+	if (COM_CheckParm("-port"))
+		Con_Printf("Ignoring -port from command line; using the port cvar (default 27015).\n");
 
 	int clockwindow_ = COM_CheckParm("-clockwindow");
 	if (clockwindow_)
