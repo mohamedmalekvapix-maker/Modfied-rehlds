@@ -1,0 +1,73 @@
+name: Build ReGameDLL CS 32-bit (dev)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ReGameDLL Linux 32-bit
+    runs-on: ubuntu-24.04
+
+    # Match the engine build: Debian 11 keeps the old glibc ABI.
+    container: debian:11-slim
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n' > /etc/apt/sources.list
+          printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            gcc-multilib \
+            g++-multilib \
+            libc6-dev \
+            libc6-dev-i386 \
+            cmake \
+            git \
+            file \
+            ca-certificates
+
+      - name: Checkout ReGameDLL_CS at the server commit
+        uses: actions/checkout@v4
+        with:
+          repository: rehlds/ReGameDLL_CS
+          ref: 139197e87df77b8a38840c9ab7e4f78913059d1f
+          submodules: recursive
+          fetch-depth: 0
+          path: regamedll
+
+      - name: Configure git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE/regamedll"
+
+      - name: Configure
+        working-directory: regamedll
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        working-directory: regamedll
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Verify binary
+        working-directory: regamedll
+        run: |
+          file build/regamedll/cs.so
+          echo "--- embedded version ---"
+          strings build/regamedll/cs.so | grep -E 'ReGameDLL version|ReGameDLL_CS/commit' || true
+          echo "--- symbol versions ---"
+          readelf -sV build/regamedll/cs.so \
+            | sed -n 's/.*@\(GLIBCXX\|GLIBC\|CXXABI\)_//p' \
+            | sort -u -V | tail -20 || true
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp regamedll/build/regamedll/cs.so dist/cs.so
+          sha256sum dist/cs.so
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: regamedll-linux32-dev
+          path: dist/cs.so
