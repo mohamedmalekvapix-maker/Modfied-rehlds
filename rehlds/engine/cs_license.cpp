@@ -2403,3 +2403,8 @@ int CS_License_MTAllowed(void)
 {
 	return __atomic_load_n(&s_mt_allowed, __ATOMIC_ACQUIRE);
 }
+
+int CS_License_ServerAllowed(void)
+{
+	return CS_License_MTAllowed();
+}

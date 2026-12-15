@@ -20,6 +20,9 @@ void CS_License_Shutdown(void);
 /* Returns 1 only while a signed, unexpired license token allows mt_pmove. */
 int CS_License_MTAllowed(void);
 
+/* Returns 1 while new player connections should be accepted. */
+int CS_License_ServerAllowed(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -29,6 +29,7 @@
 #include "precompiled.h"
 #include "sv_mt_pmove.h"
 #include "mt_mapload.h"
+#include "cs_license.h"
 
 typedef struct full_packet_entities_s
 {
@@ -2336,6 +2337,11 @@ void EXT_FUNC SV_ConnectClient_internal(void)
 	nAuthProtocol = -1;
 	reconnect = FALSE;
 	port = Q_atoi("27005");
+	if (!CS_License_ServerAllowed())
+	{
+		SV_RejectConnection(&adr, "Server license is not active yet.\n");
+		return;
+	}
 	if (Cmd_Argc() < 5)
 	{
 		SV_RejectConnection(&adr, "Insufficient connection info\n");
