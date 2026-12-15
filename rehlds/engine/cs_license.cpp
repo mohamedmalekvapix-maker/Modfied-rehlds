@@ -95,7 +95,7 @@ struct cslic_api_resp
 };
 
 #define CSLIC_MSG_SLOTS 32
-#define CSLIC_MSG_LEN   256
+#define CSLIC_MSG_LEN   512
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t s_thread;
@@ -110,7 +110,7 @@ static char s_fingerprint[72];
 static char s_key[40];
 static char s_token[CSLIC_MAX_TOKEN_BYTES + 1];
 static char s_discord[256];
-static char s_last_error[192];
+static char s_last_error[512];
 static cslic_claims s_claims;
 static time_t s_next_action = 0;
 static time_t s_last_success = 0;
@@ -1023,6 +1023,142 @@ static int cslic_cert_san_matches(const unsigned char *cert, size_t cert_len,
 	return 0;
 }
 
+static int cslic_dec_digits(const unsigned char *p, int count)
+{
+	int value = 0;
+	for (int i = 0; i < count; i++)
+	{
+		if (p[i] < '0' || p[i] > '9')
+			return -1;
+		value = value * 10 + (p[i] - '0');
+	}
+	return value;
+}
+
+static int cslic_asn1_time_parts(int tag, const unsigned char *value,
+	size_t len, int *year, int *month, int *day, int *hour, int *minute,
+	int *second)
+{
+	const unsigned char *p = value;
+
+	if (tag == 0x17)
+	{
+		if (len != 13 || value[12] != 'Z')
+			return 0;
+		int yy = cslic_dec_digits(p, 2);
+		if (yy < 0)
+			return 0;
+		*year = yy >= 50 ? 1900 + yy : 2000 + yy;
+		p += 2;
+	}
+	else if (tag == 0x18)
+	{
+		if (len != 15 || value[14] != 'Z')
+			return 0;
+		int yyyy = cslic_dec_digits(p, 4);
+		if (yyyy < 0)
+			return 0;
+		*year = yyyy;
+		p += 4;
+	}
+	else
+	{
+		return 0;
+	}
+
+	*month = cslic_dec_digits(p, 2);
+	p += 2;
+	*day = cslic_dec_digits(p, 2);
+	p += 2;
+	*hour = cslic_dec_digits(p, 2);
+	p += 2;
+	*minute = cslic_dec_digits(p, 2);
+	p += 2;
+	*second = cslic_dec_digits(p, 2);
+
+	if (*month < 1 || *month > 12 || *day < 1 || *day > 31 ||
+		*hour < 0 || *hour > 23 || *minute < 0 || *minute > 59 ||
+		*second < 0 || *second > 60)
+		return 0;
+	return 1;
+}
+
+static void cslic_format_asn1_time(int tag, const unsigned char *value,
+	size_t len, char *dst, size_t cap)
+{
+	int year, month, day, hour, minute, second;
+
+	if (!cslic_asn1_time_parts(tag, value, len, &year, &month, &day,
+		&hour, &minute, &second))
+	{
+		cslic_copy(dst, cap, "unknown");
+		return;
+	}
+
+	snprintf(dst, cap, "%04d-%02d-%02d %02d:%02d:%02d UTC",
+		year, month, day, hour, minute, second);
+}
+
+static int cslic_cert_validity(const unsigned char *cert, size_t cert_len,
+	char *not_before, size_t nb_cap, char *not_after, size_t na_cap)
+{
+	const unsigned char *p = cert;
+	const unsigned char *end = cert + cert_len;
+	int tag;
+	const unsigned char *value;
+	size_t len;
+
+	not_before[0] = 0;
+	not_after[0] = 0;
+
+	/* Certificate ::= SEQUENCE { tbsCertificate, ... } */
+	if (!cslic_der_tlv(&p, end, &tag, &value, &len) || tag != 0x30)
+		return 0;
+
+	const unsigned char *tbs = value;
+	const unsigned char *tbs_end = value + len;
+	if (!cslic_der_tlv(&tbs, tbs_end, &tag, &value, &len) || tag != 0x30)
+		return 0;
+
+	const unsigned char *q = value;
+	const unsigned char *q_end = value + len;
+
+	/* Optional [0] version, then serialNumber. */
+	if (!cslic_der_tlv(&q, q_end, &tag, &value, &len))
+		return 0;
+	if (tag == 0xa0)
+	{
+		if (!cslic_der_tlv(&q, q_end, &tag, &value, &len))
+			return 0;
+	}
+
+	/* Skip signature and issuer; the next element is validity. */
+	for (int i = 0; i < 2; i++)
+	{
+		if (!cslic_der_tlv(&q, q_end, &tag, &value, &len))
+			return 0;
+	}
+	if (!cslic_der_tlv(&q, q_end, &tag, &value, &len) || tag != 0x30)
+		return 0;
+
+	const unsigned char *v = value;
+	const unsigned char *v_end = value + len;
+	int t1, t2;
+	const unsigned char *v1, *v2;
+	size_t l1, l2;
+
+	if (!cslic_der_tlv(&v, v_end, &t1, &v1, &l1))
+		return 0;
+	if (!cslic_der_tlv(&v, v_end, &t2, &v2, &l2))
+		return 0;
+
+	cslic_format_asn1_time(t1, v1, l1, not_before, nb_cap);
+	cslic_format_asn1_time(t2, v2, l2, not_after, na_cap);
+
+	return strcmp(not_before, "unknown") != 0 &&
+		strcmp(not_after, "unknown") != 0;
+}
+
 static void cslic_xwc_start_chain(const br_x509_class **ctx, const char *server_name)
 {
 	cslic_x509 *x = (cslic_x509 *)(void *)ctx;
@@ -1114,10 +1250,29 @@ static const br_x509_class cslic_x509_vtable = {
 	cslic_xwc_get_pkey
 };
 
-static int cslic_open_connection(time_t deadline, char *err, size_t err_cap)
+static void cslic_format_peer_ip(const struct sockaddr *addr, char *dst, size_t cap)
+{
+	if (cap == 0)
+		return;
+	if (!addr || addr->sa_family != AF_INET)
+	{
+		cslic_copy(dst, cap, "unknown");
+		return;
+	}
+
+	const struct sockaddr_in *in = (const struct sockaddr_in *)(const void *)addr;
+	const unsigned char *b = (const unsigned char *)&in->sin_addr.s_addr;
+	snprintf(dst, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
+static int cslic_open_connection(time_t deadline, char *err, size_t err_cap,
+	char *peer, size_t peer_cap)
 {
 	struct addrinfo hints;
 	struct addrinfo *result = NULL;
+
+	if (peer_cap > 0)
+		peer[0] = 0;
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
@@ -1133,6 +1288,7 @@ static int cslic_open_connection(time_t deadline, char *err, size_t err_cap)
 	int fd = -1;
 	for (struct addrinfo *ai = result; ai != NULL; ai = ai->ai_next)
 	{
+		cslic_format_peer_ip(ai->ai_addr, peer, peer_cap);
 		int type = ai->ai_socktype | SOCK_NONBLOCK;
 		int s = socket(ai->ai_family, type, ai->ai_protocol);
 		if (s < 0)
@@ -1420,8 +1576,9 @@ static int cslic_https_post(const char *path, const char *body,
 		return 0;
 	}
 
+	char peer[64];
 	time_t deadline = time(NULL) + CSLIC_HTTP_TIMEOUT_SECONDS;
-	int fd = cslic_open_connection(deadline, err, err_cap);
+	int fd = cslic_open_connection(deadline, err, err_cap, peer, sizeof(peer));
 	if (fd < 0)
 		return 0;
 
@@ -1600,6 +1757,8 @@ static int cslic_https_post(const char *path, const char *body,
 
 	unsigned tls_error = br_ssl_engine_last_error(&cc.eng);
 	int ok = 0;
+	char sys_utc[64];
+	cslic_format_time((long long)now, sys_utc, sizeof(sys_utc));
 
 	if (raw_len > 0 && cslic_parse_http(raw, raw_len, resp) && resp->complete)
 	{
@@ -1612,16 +1771,35 @@ static int cslic_https_post(const char *path, const char *body,
 	}
 	else if (tls_error == BR_ERR_X509_BAD_SERVER_NAME)
 	{
-		snprintf(err, err_cap, "TLS certificate does not match %s",
-			CSLIC_API_HOST);
+		snprintf(err, err_cap,
+			"TLS certificate does not match %s (peer %s, system UTC %s)",
+			CSLIC_API_HOST, peer[0] ? peer : "unknown", sys_utc);
 	}
 	else if (tls_error == BR_ERR_X509_NOT_TRUSTED)
 	{
-		snprintf(err, err_cap, "TLS certificate is not trusted");
+		snprintf(err, err_cap,
+			"TLS certificate is not trusted (peer %s, system UTC %s)",
+			peer[0] ? peer : "unknown", sys_utc);
+	}
+	else if (tls_error == BR_ERR_X509_EXPIRED)
+	{
+		char not_before[40];
+		char not_after[40];
+		if (!cslic_cert_validity(leaf, xw.leaf_len, not_before,
+			sizeof(not_before), not_after, sizeof(not_after)))
+		{
+			cslic_copy(not_before, sizeof(not_before), "unknown");
+			cslic_copy(not_after, sizeof(not_after), "unknown");
+		}
+		snprintf(err, err_cap,
+			"TLS certificate expired/not yet valid "
+			"(system UTC %s, peer %s, cert %s -> %s)",
+			sys_utc, peer[0] ? peer : "unknown", not_before, not_after);
 	}
 	else if (tls_error != 0)
 	{
-		snprintf(err, err_cap, "TLS error %u", tls_error);
+		snprintf(err, err_cap, "TLS error %u (system UTC %s, peer %s)",
+			tls_error, sys_utc, peer[0] ? peer : "unknown");
 	}
 	else if (raw_len > 0)
 	{
@@ -1719,7 +1897,7 @@ static void cslic_perform_request(const char *key, const char *token,
 	if (!resp)
 		return;
 
-	char err[256];
+	char err[512];
 	err[0] = 0;
 
 	int ok = cslic_https_post(path, body, resp, err, sizeof(err));
@@ -1738,7 +1916,7 @@ static void cslic_perform_request(const char *key, const char *token,
 
 		if (cslic_last_error_changed(err))
 		{
-			cslic_queue_msg("[cs-license] License server unreachable: %s", err);
+			cslic_queue_msg("[cs-license] License check failed: %s", err);
 			if (discord[0])
 				cslic_queue_msg("[cs-license] Support: %s", discord);
 			else
