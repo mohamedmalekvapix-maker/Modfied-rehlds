@@ -1794,8 +1794,9 @@ static int cslic_https_post(const char *path, const char *body,
 		}
 		snprintf(err, err_cap,
 			"TLS certificate expired/not yet valid "
-			"(system UTC %s, peer %s, cert %s -> %s)",
-			sys_utc, peer[0] ? peer : "unknown", not_before, not_after);
+			"(system UTC %s, x509 days=%u sec=%u, peer %s, cert %s -> %s)",
+			sys_utc, (unsigned)xc.days, (unsigned)xc.seconds,
+			peer[0] ? peer : "unknown", not_before, not_after);
 	}
 	else if (tls_error != 0)
 	{
@@ -2305,6 +2306,8 @@ void CS_License_Init(void)
 
 	Con_Printf("[cs-license] customer=%s build=%s feature=%s\n",
 		CSLIC_CUSTOMER_CODE, CSLIC_BUILD_CODE, CSLIC_FEATURE);
+	Con_Printf("[cs-license] engine build %s %s\n", __DATE__, __TIME__);
+	Con_Printf("[cs-license] base_dir=%s\n", s_base_dir);
 
 #ifdef SV_FORCED_PORT
 	Con_Printf("[cs-license] Engine pinned to port %d, license API %s\n",
