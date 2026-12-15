@@ -1605,7 +1605,8 @@ static int cslic_https_post(const char *path, const char *body,
 		cslic_trust_anchor_count);
 
 	time_t now = time(NULL);
-	br_x509_minimal_set_time(&xc, (uint32_t)(now / 86400),
+	/* BearSSL counts days since 0000-01-01, not since the Unix epoch. */
+	br_x509_minimal_set_time(&xc, (uint32_t)(now / 86400) + 719528,
 		(uint32_t)(now % 86400));
 
 	xw.vtable = &cslic_x509_vtable;
