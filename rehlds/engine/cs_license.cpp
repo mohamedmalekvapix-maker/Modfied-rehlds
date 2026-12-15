@@ -1344,8 +1344,11 @@ static int cslic_open_connection(time_t deadline, char *err, size_t err_cap,
 }
 
 static int cslic_sock_send(int fd, const unsigned char *data, size_t len,
-	time_t deadline)
+	time_t deadline, int *timed_out, int *sock_errno)
 {
+	*timed_out = 0;
+	*sock_errno = 0;
+
 	while (len > 0)
 	{
 		ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
@@ -1360,22 +1363,34 @@ static int cslic_sock_send(int fd, const unsigned char *data, size_t len,
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
 		{
 			if (time(NULL) >= deadline)
+			{
+				*timed_out = 1;
 				return 0;
+			}
 			struct pollfd pfd;
 			pfd.fd = fd;
 			pfd.events = POLLOUT;
 			pfd.revents = 0;
-			poll(&pfd, 1, 500);
+			int pr = poll(&pfd, 1, 500);
+			if (pr < 0 && errno != EINTR)
+			{
+				*sock_errno = errno;
+				return 0;
+			}
 			continue;
 		}
+		*sock_errno = (n < 0) ? errno : EPIPE;
 		return 0;
 	}
 	return 1;
 }
 
 static int cslic_sock_recv(int fd, unsigned char *data, size_t cap,
-	time_t deadline)
+	time_t deadline, int *timed_out, int *sock_errno)
 {
+	*timed_out = 0;
+	*sock_errno = 0;
+
 	for (;;)
 	{
 		ssize_t n = recv(fd, data, cap, 0);
@@ -1386,14 +1401,23 @@ static int cslic_sock_recv(int fd, unsigned char *data, size_t cap,
 		if (errno == EAGAIN || errno == EWOULDBLOCK)
 		{
 			if (time(NULL) >= deadline)
+			{
+				*timed_out = 1;
 				return -1;
+			}
 			struct pollfd pfd;
 			pfd.fd = fd;
 			pfd.events = POLLIN;
 			pfd.revents = 0;
-			poll(&pfd, 1, 500);
+			int pr = poll(&pfd, 1, 500);
+			if (pr < 0 && errno != EINTR)
+			{
+				*sock_errno = errno;
+				return -1;
+			}
 			continue;
 		}
+		*sock_errno = errno;
 		return -1;
 	}
 }
@@ -1643,12 +1667,28 @@ static int cslic_https_post(const char *path, const char *body,
 	size_t request_off = 0;
 	size_t raw_len = 0;
 	int request_flushed = 0;
+	int peer_closed = 0;
+	unsigned last_state = 0;
+	char io_error[160];
+	io_error[0] = 0;
 
 	for (;;)
 	{
 		unsigned state = br_ssl_engine_current_state(&cc.eng);
+		last_state = state;
+
 		if (state & BR_SSL_CLOSED)
+		{
+			if (!io_error[0])
+				snprintf(io_error, sizeof(io_error), "TLS engine closed");
 			break;
+		}
+		if (state == 0)
+		{
+			if (!io_error[0])
+				snprintf(io_error, sizeof(io_error), "TLS engine not ready");
+			break;
+		}
 
 		int did_work = 0;
 
@@ -1658,9 +1698,17 @@ static int cslic_https_post(const char *path, const char *body,
 			unsigned char *buf = br_ssl_engine_sendrec_buf(&cc.eng, &len);
 			if (buf && len > 0)
 			{
-				if (!cslic_sock_send(fd, buf, len, deadline))
+				int send_timed_out = 0;
+				int send_errno = 0;
+				if (!cslic_sock_send(fd, buf, len, deadline,
+					&send_timed_out, &send_errno))
 				{
-					snprintf(err, err_cap, "TLS send failed");
+					if (send_timed_out)
+						snprintf(io_error, sizeof(io_error),
+							"TLS send timeout");
+					else
+						snprintf(io_error, sizeof(io_error),
+							"TLS send failed (errno %d)", send_errno);
 					break;
 				}
 				br_ssl_engine_sendrec_ack(&cc.eng, len);
@@ -1684,28 +1732,21 @@ static int cslic_https_post(const char *path, const char *body,
 				br_ssl_engine_recvapp_ack(&cc.eng, len);
 				did_work = 1;
 				if (raw_len >= CSLIC_MAX_HTTP_BYTES)
-					break;
-			}
-		}
-
-		if (state & BR_SSL_RECVREC)
-		{
-			size_t len = 0;
-			unsigned char *buf = br_ssl_engine_recvrec_buf(&cc.eng, &len);
-			if (buf && len > 0)
-			{
-				int n = cslic_sock_recv(fd, buf, len, deadline);
-				if (n <= 0)
 				{
-					if (raw_len == 0)
-						snprintf(err, err_cap, "TLS receive failed");
+					if (!io_error[0])
+						snprintf(io_error, sizeof(io_error),
+							"response buffer full");
 					break;
 				}
-				br_ssl_engine_recvrec_ack(&cc.eng, (size_t)n);
-				did_work = 1;
 			}
 		}
 
+		/*
+		 * Send application data before reading from the socket.
+		 * Right after the handshake BearSSL reports SENDAPP and RECVREC
+		 * together. Waiting for the peer first would deadlock until the
+		 * timeout because the server is still waiting for the request.
+		 */
 		if (state & BR_SSL_SENDAPP)
 		{
 			if (request_off < (size_t)request_len)
@@ -1737,12 +1778,54 @@ static int cslic_https_post(const char *path, const char *body,
 			}
 		}
 
+		if (!did_work && (state & BR_SSL_RECVREC))
+		{
+			size_t len = 0;
+			unsigned char *buf = br_ssl_engine_recvrec_buf(&cc.eng, &len);
+			if (buf && len > 0)
+			{
+				int recv_timed_out = 0;
+				int recv_errno = 0;
+				int n = cslic_sock_recv(fd, buf, len, deadline,
+					&recv_timed_out, &recv_errno);
+				if (n > 0)
+				{
+					br_ssl_engine_recvrec_ack(&cc.eng, (size_t)n);
+					did_work = 1;
+				}
+				else if (n == 0)
+				{
+					peer_closed = 1;
+					if (!io_error[0])
+						snprintf(io_error, sizeof(io_error),
+							"peer closed connection");
+					break;
+				}
+				else if (recv_timed_out)
+				{
+					if (!io_error[0])
+						snprintf(io_error, sizeof(io_error),
+							request_flushed ? "response read timeout"
+							: "handshake read timeout");
+					break;
+				}
+				else
+				{
+					snprintf(io_error, sizeof(io_error),
+						"TLS receive failed (errno %d)", recv_errno);
+					break;
+				}
+			}
+		}
+
 		if (!did_work)
 		{
 			if (time(NULL) >= deadline)
 			{
-				if (raw_len == 0)
-					snprintf(err, err_cap, "TLS timeout");
+				if (!io_error[0])
+					snprintf(io_error, sizeof(io_error),
+						request_flushed ? "response timeout"
+						: "handshake timeout");
 				break;
 			}
 
@@ -1757,6 +1840,7 @@ static int cslic_https_post(const char *path, const char *body,
 	close(fd);
 
 	unsigned tls_error = br_ssl_engine_last_error(&cc.eng);
+	last_state = br_ssl_engine_current_state(&cc.eng);
 	int ok = 0;
 	char sys_utc[64];
 	cslic_format_time((long long)now, sys_utc, sizeof(sys_utc));
@@ -1800,16 +1884,27 @@ static int cslic_https_post(const char *path, const char *body,
 	}
 	else if (tls_error != 0)
 	{
-		snprintf(err, err_cap, "TLS error %u (system UTC %s, peer %s)",
-			tls_error, sys_utc, peer[0] ? peer : "unknown");
-	}
-	else if (raw_len > 0)
-	{
-		snprintf(err, err_cap, "incomplete server response");
+		snprintf(err, err_cap,
+			"TLS error %u (io=%s, state=0x%x, sent=%u/%u, flushed=%d, raw=%u, peer_closed=%d, system UTC %s, peer %s)",
+			tls_error, io_error[0] ? io_error : "none", last_state,
+			(unsigned)request_off, (unsigned)request_len, request_flushed,
+			(unsigned)raw_len, peer_closed, sys_utc,
+			peer[0] ? peer : "unknown");
 	}
 	else
 	{
-		snprintf(err, err_cap, "empty server response");
+		const char *base = "empty server response";
+		if (raw_len > 0)
+			base = "incomplete server response";
+		else if (io_error[0])
+			base = io_error;
+
+		snprintf(err, err_cap,
+			"%s (io=%s, state=0x%x tls=%u, sent=%u/%u, flushed=%d, raw=%u, peer_closed=%d, utc %s, peer %s)",
+			base, io_error[0] ? io_error : "none", last_state, tls_error,
+			(unsigned)request_off, (unsigned)request_len, request_flushed,
+			(unsigned)raw_len, peer_closed, sys_utc,
+			peer[0] ? peer : "unknown");
 	}
 
 	free(iobuf);
