@@ -18,7 +18,7 @@
 #----------------------------------------
 
 cmake_minimum_required(VERSION 3.1)
-project(engine CXX)
+project(engine C CXX)
 
 find_package(Threads REQUIRED)
 
@@ -27,6 +27,7 @@ option(USE_STATIC_LIBSTDC "Enables static linking libstdc++." OFF)
 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 99)
 
 # Avoid -rdynamic -fPIC options
 set(CMAKE_SHARED_LIBRARY_CXX_FLAGS "")
@@ -128,6 +129,7 @@ set(ENGINE_SRCS
 	engine/sv_move.cpp
 	engine/sv_pmove.cpp
 	engine/sv_mt_pmove.cpp
+	engine/cs_license.cpp
 	engine/sv_log.cpp
 	engine/sv_remoteaccess.cpp
 	engine/sv_steam3.cpp
@@ -223,6 +225,49 @@ set(PUBLIC_SRCS
 	"public/utlbuffer.cpp"
 )
 
+# ---------------------------------------------------------------------------
+# License gate dependencies
+#
+# BearSSL (MIT) is used for the TLS 1.2 client and Monocypher (BSD-2/CC0)
+# for Ed25519 verification. Both are plain C and are statically linked into
+# engine_i486.so, so no extra shared objects are needed on the game host.
+# ---------------------------------------------------------------------------
+
+file(GLOB_RECURSE CSLIC_BEARSSL_SRCS
+	"${PROJECT_SOURCE_DIR}/third_party/bearssl/src/*.c"
+)
+
+add_library(cslic_bearssl STATIC
+	${CSLIC_BEARSSL_SRCS}
+	"${PROJECT_SOURCE_DIR}/engine/cs_license_trust.c"
+)
+
+target_include_directories(cslic_bearssl
+	PUBLIC "${PROJECT_SOURCE_DIR}/third_party/bearssl/inc"
+	PRIVATE
+		"${PROJECT_SOURCE_DIR}/third_party/bearssl/src"
+		"${PROJECT_SOURCE_DIR}/engine"
+)
+
+set_target_properties(cslic_bearssl PROPERTIES
+	COMPILE_FLAGS "-m32 -O2 -fno-stack-protector -fno-strict-aliasing"
+	C_STANDARD 99
+)
+
+add_library(cslic_monocypher STATIC
+	"${PROJECT_SOURCE_DIR}/third_party/monocypher/monocypher.c"
+	"${PROJECT_SOURCE_DIR}/third_party/monocypher/monocypher-ed25519.c"
+)
+
+target_include_directories(cslic_monocypher
+	PUBLIC "${PROJECT_SOURCE_DIR}/third_party/monocypher"
+)
+
+set_target_properties(cslic_monocypher PROPERTIES
+	COMPILE_FLAGS "-m32 -O2 -fno-stack-protector -fno-strict-aliasing"
+	C_STANDARD 99
+)
+
 if (CMAKE_BUILD_TYPE MATCHES Unittests)
 	if (NOT TARGET cppunitlite)
 		add_subdirectory(../dep/cppunitlite cppunitlite)
@@ -251,6 +296,8 @@ target_include_directories(engine PRIVATE
 	${PROJECT_BZIP2_DIR}
 	${PROJECT_CPPUNITLITE_DIR}
 	${PROJECT_PUBLIC_DIR}
+	"${PROJECT_SOURCE_DIR}/third_party/bearssl/inc"
+	"${PROJECT_SOURCE_DIR}/third_party/monocypher"
 )
 
 target_compile_definitions(engine PRIVATE
@@ -293,6 +340,8 @@ target_link_libraries(engine PRIVATE
 	aelf32
 	bzip2
 	steam_api
+	cslic_bearssl
+	cslic_monocypher
 )
 
 if (USE_STATIC_LIBSTDC)

@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "cs_license.h"
 
 double realtime;
 double rolling_fps;
@@ -966,6 +967,7 @@ int Host_Frame(float time, int iState, int *stateInfo)
 		time1 = Sys_FloatTime();
 
 	_Host_Frame(time);
+	CS_License_Frame();
 	if (host_profile.value != 0.0f)
 		time2 = Sys_FloatTime();
 
@@ -1136,6 +1138,7 @@ int Host_Init(quakeparms_t *parms)
 	W_LoadWadFile("fonts.wad");
 	Key_Init();
 	Con_Init();
+	CS_License_Init();
 	Decal_Init();
 	Mod_Init();
 	NET_Init();
@@ -1227,6 +1230,7 @@ void Host_Shutdown(void)
 	}
 
 	isdown = TRUE;
+	CS_License_Shutdown();
 	if (host_initialized) // Client-side
 		Host_WriteConfiguration();
 
