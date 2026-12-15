@@ -36,7 +36,6 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
@@ -1134,13 +1133,10 @@ static int cslic_open_connection(time_t deadline, char *err, size_t err_cap)
 	int fd = -1;
 	for (struct addrinfo *ai = result; ai != NULL; ai = ai->ai_next)
 	{
-		int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		int type = ai->ai_socktype | SOCK_NONBLOCK;
+		int s = socket(ai->ai_family, type, ai->ai_protocol);
 		if (s < 0)
 			continue;
-
-		int flags = fcntl(s, F_GETFL, 0);
-		if (flags >= 0)
-			fcntl(s, F_SETFL, flags | O_NONBLOCK);
 
 		int rc = connect(s, ai->ai_addr, (socklen_t)ai->ai_addrlen);
 		if (rc == 0)

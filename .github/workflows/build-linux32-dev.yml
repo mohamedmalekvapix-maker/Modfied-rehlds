@@ -98,6 +98,8 @@ jobs:
               echo "$file: ${prefix} max=${found:-none} limit=${limit}"
               if [ -n "$found" ] && dpkg --compare-versions "$found" gt "$limit"; then
                 echo "ERROR: $file requires ${prefix}_${found} but the limit is ${prefix}_${limit}"
+                echo "Symbols requiring ${prefix}_${found}:"
+                objdump -T "$file" | grep "${prefix}_${found}" || true
                 failed=1
               fi
             done
