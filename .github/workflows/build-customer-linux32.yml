@@ -1,0 +1,224 @@
+name: Build customer engine (Linux 32-bit)
+
+on:
+  workflow_dispatch:
+    inputs:
+      customer_code:
+        description: 'Customer code compiled into the engine (for example CUST-000002)'
+        required: true
+        type: string
+      build_code:
+        description: 'Build code compiled into the engine (for example CSMT-B-000002-XXXXXX)'
+        required: true
+        type: string
+      engine_version:
+        description: 'Engine version sent to the license server'
+        required: true
+        default: 'csmt-engine-27015'
+        type: string
+      port:
+        description: 'Game and Steam port pinned by this engine build'
+        required: true
+        default: '27015'
+        type: choice
+        options:
+          - '27015'
+          - '27016'
+
+jobs:
+  build:
+    name: Customer engine Linux 32-bit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    # Build against Debian 11 so the binaries keep the old glibc ABI and run
+    # on game hosts that are not on the newest distro.
+    container: debian:11-slim
+
+    steps:
+      - name: Validate build identity and port
+        shell: bash
+        env:
+          CUSTOMER_CODE: ${{ inputs.customer_code }}
+          BUILD_CODE: ${{ inputs.build_code }}
+          ENGINE_VERSION: ${{ inputs.engine_version }}
+          FORCED_PORT: ${{ inputs.port }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$CUSTOMER_CODE" | grep -Eq '^[A-Z0-9][A-Z0-9-]{1,30}$' || {
+            echo "ERROR: invalid customer_code (use A-Z, 0-9, hyphen; max 31 characters)"
+            exit 1
+          }
+          printf '%s\n' "$BUILD_CODE" | grep -Eq '^[A-Z0-9][A-Z0-9-]{1,63}$' || {
+            echo "ERROR: invalid build_code (use A-Z, 0-9, hyphen; max 63 characters)"
+            exit 1
+          }
+          printf '%s\n' "$ENGINE_VERSION" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || {
+            echo "ERROR: invalid engine_version (use A-Z, a-z, 0-9, dot, underscore, hyphen; max 64 characters)"
+            exit 1
+          }
+          case "$FORCED_PORT" in
+            27015|27016) ;;
+            *) echo "ERROR: unsupported port: $FORCED_PORT"; exit 1 ;;
+          esac
+
+      - name: Install build dependencies
+        run: |
+          # Debian 11 is EOL, so its live mirrors no longer carry the exact
+          # package versions. Point apt at the Debian archive instead.
+          printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n' > /etc/apt/sources.list
+          printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            gcc-multilib \
+            g++-multilib \
+            libc6-dev \
+            libc6-dev-i386 \
+            cmake \
+            git \
+            file \
+            ca-certificates
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Configure customer engine
+        shell: bash
+        env:
+          CUSTOMER_CODE: ${{ inputs.customer_code }}
+          BUILD_CODE: ${{ inputs.build_code }}
+          ENGINE_VERSION: ${{ inputs.engine_version }}
+          FORCED_PORT: ${{ inputs.port }}
+        run: |
+          set -euo pipefail
+          cmake -B build-customer -DCMAKE_BUILD_TYPE=Release \
+            -DSV_FORCED_PORT="$FORCED_PORT" \
+            -DCSLIC_CUSTOMER_CODE="$CUSTOMER_CODE" \
+            -DCSLIC_BUILD_CODE="$BUILD_CODE" \
+            -DCSLIC_ENGINE_VERSION="$ENGINE_VERSION"
+          echo "--- customer build cache ---"
+          grep -E '^(SV_FORCED_PORT|CSLIC_CUSTOMER_CODE|CSLIC_BUILD_CODE|CSLIC_ENGINE_VERSION):' build-customer/CMakeCache.txt
+
+      - name: Build customer engine
+        run: cmake --build build-customer --target engine -j"$(nproc)"
+
+      - name: Package and verify
+        shell: bash
+        env:
+          CUSTOMER_CODE: ${{ inputs.customer_code }}
+          BUILD_CODE: ${{ inputs.build_code }}
+          ENGINE_VERSION: ${{ inputs.engine_version }}
+          FORCED_PORT: ${{ inputs.port }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build-customer/rehlds/engine_i486.so dist/engine_i486.so
+          file dist/engine_i486.so
+
+          echo "--- embedded identity checks ---"
+          for value in "$CUSTOMER_CODE" "$BUILD_CODE" "$ENGINE_VERSION"; do
+            if ! grep -a -F -q "$value" dist/engine_i486.so; then
+              echo "ERROR: expected identity string missing from engine: $value"
+              exit 1
+            fi
+          done
+          if [ "$CUSTOMER_CODE" != "CUST-TEST01" ] && grep -a -F -q 'CUST-TEST01' dist/engine_i486.so; then
+            echo "ERROR: test customer code is still embedded in this customer engine"
+            exit 1
+          fi
+          if [ "$BUILD_CODE" != "CSMT-B-TEST01-AAAAAA" ] && grep -a -F -q 'CSMT-B-TEST01-AAAAAA' dist/engine_i486.so; then
+            echo "ERROR: test build code is still embedded in this customer engine"
+            exit 1
+          fi
+          echo "identity strings OK: customer=$CUSTOMER_CODE build=$BUILD_CODE version=$ENGINE_VERSION port=$FORCED_PORT"
+
+          echo "--- engine PT_TLS (memsz must fit glibc static TLS surplus) ---"
+          readelf -lW dist/engine_i486.so | grep TLS || true
+          echo "--- engine TLS relocations ---"
+          readelf -rW dist/engine_i486.so | grep -i tls | awk '{print $3}' | sort | uniq -c || true
+          echo "--- compiler ---"
+          g++ --version | head -n 1
+
+          echo "--- 32-bit ABI symbol versions ---"
+          failed=0
+          for pair in "GLIBC:2.7" "GLIBCXX:3.4.15" "CXXABI:1.3"; do
+            prefix="${pair%%:*}"
+            limit="${pair##*:}"
+            found=$(objdump -T dist/engine_i486.so | grep -o "${prefix}_[0-9.]*" \
+              | sed "s/^${prefix}_//" | sort -uV | tail -n 1 || true)
+            echo "engine_i486.so: ${prefix} max=${found:-none} limit=${limit}"
+            if [ -n "$found" ] && dpkg --compare-versions "$found" gt "$limit"; then
+              echo "ERROR: engine requires ${prefix}_${found} but the limit is ${prefix}_${limit}"
+              echo "Symbols requiring ${prefix}_${found}:"
+              objdump -T dist/engine_i486.so | grep "${prefix}_${found}" || true
+              failed=1
+            fi
+          done
+          exit $failed
+
+      - name: Write build info
+        shell: bash
+        env:
+          CUSTOMER_CODE: ${{ inputs.customer_code }}
+          BUILD_CODE: ${{ inputs.build_code }}
+          ENGINE_VERSION: ${{ inputs.engine_version }}
+          FORCED_PORT: ${{ inputs.port }}
+        run: |
+          set -euo pipefail
+          sha256=$(sha256sum dist/engine_i486.so | awk '{print $1}')
+          size=$(stat -c '%s' dist/engine_i486.so)
+          {
+            echo "CSMT customer engine build"
+            echo "==========================="
+            echo
+            echo "Source commit : $GITHUB_SHA"
+            echo "CI run        : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "CI result     : success"
+            echo "Built (UTC)   : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "Compiler      : $(g++ --version | head -n 1)"
+            echo
+            echo "File in this folder"
+            echo "  engine_i486.so   $size bytes"
+            echo "    SHA256 $sha256"
+            echo "    bind/Steam port forced to $FORCED_PORT"
+            echo
+            echo "Embedded license identity"
+            echo "  customer : $CUSTOMER_CODE"
+            echo "  build    : $BUILD_CODE"
+            echo "  feature  : mt_pmove"
+            echo "  API      : https://fury.optikl.ink:443"
+            echo "  version  : $ENGINE_VERSION"
+            echo
+            echo "ABI gate verified by CI"
+            echo "  GLIBC   limit 2.7"
+            echo "  GLIBCXX limit 3.4.15"
+            echo "  CXXABI  limit 1.3"
+            echo
+            echo "Required files on the game server"
+            echo "  engine_i486.so     <- this build"
+            echo "  cs_license.key     <- customer license key (never share it)"
+            echo "  cs_license.token   <- created automatically after activation"
+            echo "  cs_license.state   <- created automatically"
+            echo
+            echo "After uploading, fully STOP and START the server process."
+            echo "Then check the console for:"
+            echo "  [cs-license] customer=$CUSTOMER_CODE build=$BUILD_CODE feature=mt_pmove"
+            echo "  Engine pinned to port $FORCED_PORT"
+            echo "  [cs-license] License OK for $BUILD_CODE"
+            echo "  [cs-license] MT gate OPEN"
+          } > dist/BUILD_INFO.txt
+
+      - name: Upload customer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: csmt-customer-${{ inputs.customer_code }}-${{ inputs.build_code }}
+          path: dist/*
+          if-no-files-found: error

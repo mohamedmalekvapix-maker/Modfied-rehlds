@@ -7,8 +7,12 @@
  * accepted when its cid/bid claims match the two codes below. Rebuild the
  * engine when a customer or build code changes.
  */
+#ifndef CSLIC_CUSTOMER_CODE
 #define CSLIC_CUSTOMER_CODE   "CUST-TEST01"
+#endif
+#ifndef CSLIC_BUILD_CODE
 #define CSLIC_BUILD_CODE      "CSMT-B-TEST01-AAAAAA"
+#endif
 #define CSLIC_FEATURE         "mt_pmove"
 
 /* License server endpoint. */
@@ -16,7 +20,9 @@
 #define CSLIC_API_PORT_TEXT   "443"
 #define CSLIC_ACTIVATE_PATH   "/api/activate.php"
 #define CSLIC_REVALIDATE_PATH "/api/revalidate.php"
+#ifndef CSLIC_ENGINE_VERSION
 #define CSLIC_ENGINE_VERSION  "csmt-engine-test27016"
+#endif
 
 /*
  * Runtime files live next to engine_i486.so, which is the HLDS base

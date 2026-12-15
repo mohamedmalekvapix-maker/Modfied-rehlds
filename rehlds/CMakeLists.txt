@@ -37,6 +37,26 @@ set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "")
 # targets 27015; pass -DSV_FORCED_PORT=27016 to build an engine for a second
 # server on the same IP.
 set(SV_FORCED_PORT "27015" CACHE STRING "Game port pinned by this engine build")
+
+# Per-customer license identity. Defaults keep the existing test identity;
+# customer builds override these with -D options (see the customer workflow).
+set(CSLIC_CUSTOMER_CODE "CUST-TEST01" CACHE STRING "Customer code compiled into the engine")
+set(CSLIC_BUILD_CODE "CSMT-B-TEST01-AAAAAA" CACHE STRING "Build code compiled into the engine")
+set(CSLIC_ENGINE_VERSION "csmt-engine-test27016" CACHE STRING "Engine version sent to the license server")
+
+string(LENGTH "${CSLIC_CUSTOMER_CODE}" CSLIC_CUSTOMER_CODE_LEN)
+if (CSLIC_CUSTOMER_CODE_LEN LESS 2 OR CSLIC_CUSTOMER_CODE_LEN GREATER 31 OR NOT "${CSLIC_CUSTOMER_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
+	message(FATAL_ERROR "Invalid CSLIC_CUSTOMER_CODE: ${CSLIC_CUSTOMER_CODE}")
+endif()
+string(LENGTH "${CSLIC_BUILD_CODE}" CSLIC_BUILD_CODE_LEN)
+if (CSLIC_BUILD_CODE_LEN LESS 2 OR CSLIC_BUILD_CODE_LEN GREATER 63 OR NOT "${CSLIC_BUILD_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
+	message(FATAL_ERROR "Invalid CSLIC_BUILD_CODE: ${CSLIC_BUILD_CODE}")
+endif()
+string(LENGTH "${CSLIC_ENGINE_VERSION}" CSLIC_ENGINE_VERSION_LEN)
+if (CSLIC_ENGINE_VERSION_LEN LESS 1 OR CSLIC_ENGINE_VERSION_LEN GREATER 64 OR NOT "${CSLIC_ENGINE_VERSION}" MATCHES "^[A-Za-z0-9._-]+$")
+	message(FATAL_ERROR "Invalid CSLIC_ENGINE_VERSION: ${CSLIC_ENGINE_VERSION}")
+endif()
+
 set(COMPILE_FLAGS "-m32 -U_FORTIFY_SOURCE -DFORTIFY_SOURCE=0 -DSV_FORCED_PORT=${SV_FORCED_PORT}")
 set(LINK_FLAGS "-m32")
 
@@ -320,6 +340,9 @@ target_compile_definitions(engine PRIVATE
 	_unlink=unlink
 	_vsnprintf=vsnprintf
 	_vsnwprintf=vswprintf
+	CSLIC_CUSTOMER_CODE="${CSLIC_CUSTOMER_CODE}"
+	CSLIC_BUILD_CODE="${CSLIC_BUILD_CODE}"
+	CSLIC_ENGINE_VERSION="${CSLIC_ENGINE_VERSION}"
 
 	$<$<CONFIG:Unittests>:
 	REHLDS_UNIT_TESTS REHLDS_SSE REHLDS_JIT>
