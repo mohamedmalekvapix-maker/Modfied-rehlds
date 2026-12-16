@@ -28,7 +28,9 @@
 
 #include "precompiled.h"
 #include "sv_mt_pmove.h"
+#ifdef CSLIC_ENABLED
 #include "cs_license.h"
+#endif
 
 sv_adjusted_positions_t truepositions[MAX_CLIENTS];
 qboolean g_balreadymoved;
@@ -2060,7 +2062,11 @@ void SV_MT_PM_Flush(void)
 
 	const bool profile = sv_mt_profile.value != 0.0f;
 
+#ifdef CSLIC_ENABLED
 	if (sv_mt_pmove.value != 0.0f && CS_License_MTAllowed() != 0)
+#else
+	if (sv_mt_pmove.value != 0.0f)
+#endif
 	{
 		for (;;)
 		{

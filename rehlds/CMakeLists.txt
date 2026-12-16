@@ -33,28 +33,40 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_SHARED_LIBRARY_CXX_FLAGS "")
 set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "")
 
-# Option B pins the server bind/Steam port at compile time. The default build
-# targets 27015; pass -DSV_FORCED_PORT=27016 to build an engine for a second
-# server on the same IP.
-set(SV_FORCED_PORT "27015" CACHE STRING "Game port pinned by this engine build")
+# Customer builds pin the server bind/Steam port at compile time. The default
+# build targets 27015; pass -DSV_FORCED_PORT=27016 to build an engine for a
+# second server on the same IP.
+#
+# The main server engine (built with -DSV_RUNTIME_PORT=ON) uses SV_FORCED_PORT
+# only as the fallback default and reads the actual port from cs_port.cfg next
+# to engine_i486.so at startup.
+set(SV_FORCED_PORT "27015" CACHE STRING "Game port pinned by this engine build (or runtime default)")
+option(SV_RUNTIME_PORT "Read the server bind/Steam port from cs_port.cfg at startup" OFF)
 
-# Per-customer license identity. Defaults keep the existing test identity;
-# customer builds override these with -D options (see the customer workflow).
-set(CSLIC_CUSTOMER_CODE "CUST-TEST01" CACHE STRING "Customer code compiled into the engine")
-set(CSLIC_BUILD_CODE "CSMT-B-TEST01-AAAAAA" CACHE STRING "Build code compiled into the engine")
-set(CSLIC_ENGINE_VERSION "csmt-engine-test27016" CACHE STRING "Engine version sent to the license server")
+# Customer license gate. ON keeps the existing customer/test behavior. The
+# main server build passes -DCSLIC_ENABLED=OFF so no license code, strings,
+# TLS stack, or player gate are compiled into the engine.
+option(CSLIC_ENABLED "Compile the customer license gate and HTTPS client into the engine" ON)
 
-string(LENGTH "${CSLIC_CUSTOMER_CODE}" CSLIC_CUSTOMER_CODE_LEN)
-if (CSLIC_CUSTOMER_CODE_LEN LESS 2 OR CSLIC_CUSTOMER_CODE_LEN GREATER 31 OR NOT "${CSLIC_CUSTOMER_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
-	message(FATAL_ERROR "Invalid CSLIC_CUSTOMER_CODE: ${CSLIC_CUSTOMER_CODE}")
-endif()
-string(LENGTH "${CSLIC_BUILD_CODE}" CSLIC_BUILD_CODE_LEN)
-if (CSLIC_BUILD_CODE_LEN LESS 2 OR CSLIC_BUILD_CODE_LEN GREATER 63 OR NOT "${CSLIC_BUILD_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
-	message(FATAL_ERROR "Invalid CSLIC_BUILD_CODE: ${CSLIC_BUILD_CODE}")
-endif()
-string(LENGTH "${CSLIC_ENGINE_VERSION}" CSLIC_ENGINE_VERSION_LEN)
-if (CSLIC_ENGINE_VERSION_LEN LESS 1 OR CSLIC_ENGINE_VERSION_LEN GREATER 64 OR NOT "${CSLIC_ENGINE_VERSION}" MATCHES "^[A-Za-z0-9._-]+$")
-	message(FATAL_ERROR "Invalid CSLIC_ENGINE_VERSION: ${CSLIC_ENGINE_VERSION}")
+if (CSLIC_ENABLED)
+	# Per-customer license identity. Defaults keep the existing test identity;
+	# customer builds override these with -D options (see the customer workflow).
+	set(CSLIC_CUSTOMER_CODE "CUST-TEST01" CACHE STRING "Customer code compiled into the engine")
+	set(CSLIC_BUILD_CODE "CSMT-B-TEST01-AAAAAA" CACHE STRING "Build code compiled into the engine")
+	set(CSLIC_ENGINE_VERSION "csmt-engine-test27016" CACHE STRING "Engine version sent to the license server")
+
+	string(LENGTH "${CSLIC_CUSTOMER_CODE}" CSLIC_CUSTOMER_CODE_LEN)
+	if (CSLIC_CUSTOMER_CODE_LEN LESS 2 OR CSLIC_CUSTOMER_CODE_LEN GREATER 31 OR NOT "${CSLIC_CUSTOMER_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
+		message(FATAL_ERROR "Invalid CSLIC_CUSTOMER_CODE: ${CSLIC_CUSTOMER_CODE}")
+	endif()
+	string(LENGTH "${CSLIC_BUILD_CODE}" CSLIC_BUILD_CODE_LEN)
+	if (CSLIC_BUILD_CODE_LEN LESS 2 OR CSLIC_BUILD_CODE_LEN GREATER 63 OR NOT "${CSLIC_BUILD_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
+		message(FATAL_ERROR "Invalid CSLIC_BUILD_CODE: ${CSLIC_BUILD_CODE}")
+	endif()
+	string(LENGTH "${CSLIC_ENGINE_VERSION}" CSLIC_ENGINE_VERSION_LEN)
+	if (CSLIC_ENGINE_VERSION_LEN LESS 1 OR CSLIC_ENGINE_VERSION_LEN GREATER 64 OR NOT "${CSLIC_ENGINE_VERSION}" MATCHES "^[A-Za-z0-9._-]+$")
+		message(FATAL_ERROR "Invalid CSLIC_ENGINE_VERSION: ${CSLIC_ENGINE_VERSION}")
+	endif()
 endif()
 
 set(COMPILE_FLAGS "-m32 -U_FORTIFY_SOURCE -DFORTIFY_SOURCE=0 -DSV_FORCED_PORT=${SV_FORCED_PORT}")
@@ -149,7 +161,6 @@ set(ENGINE_SRCS
 	engine/sv_move.cpp
 	engine/sv_pmove.cpp
 	engine/sv_mt_pmove.cpp
-	engine/cs_license.cpp
 	engine/sv_log.cpp
 	engine/sv_remoteaccess.cpp
 	engine/sv_steam3.cpp
@@ -216,6 +227,10 @@ set(ENGINE_SRCS
 	rehlds/rehlds_security.cpp
 )
 
+if (CSLIC_ENABLED)
+	list(APPEND ENGINE_SRCS engine/cs_license.cpp)
+endif()
+
 set(UNITTESTS_SRCS
 	unittests/common_tests.cpp
 	unittests/crc32c_tests.cpp
@@ -246,47 +261,50 @@ set(PUBLIC_SRCS
 )
 
 # ---------------------------------------------------------------------------
-# License gate dependencies
+# License gate dependencies (customer builds only)
 #
 # BearSSL (MIT) is used for the TLS 1.2 client and Monocypher (BSD-2/CC0)
 # for Ed25519 verification. Both are plain C and are statically linked into
 # engine_i486.so, so no extra shared objects are needed on the game host.
+# With -DCSLIC_ENABLED=OFF none of this is built or linked.
 # ---------------------------------------------------------------------------
 
-file(GLOB_RECURSE CSLIC_BEARSSL_SRCS
-	"${PROJECT_SOURCE_DIR}/third_party/bearssl/src/*.c"
-)
+if (CSLIC_ENABLED)
+	file(GLOB_RECURSE CSLIC_BEARSSL_SRCS
+		"${PROJECT_SOURCE_DIR}/third_party/bearssl/src/*.c"
+	)
 
-add_library(cslic_bearssl STATIC
-	${CSLIC_BEARSSL_SRCS}
-	"${PROJECT_SOURCE_DIR}/engine/cs_license_trust.c"
-)
+	add_library(cslic_bearssl STATIC
+		${CSLIC_BEARSSL_SRCS}
+		"${PROJECT_SOURCE_DIR}/engine/cs_license_trust.c"
+	)
 
-target_include_directories(cslic_bearssl
-	PUBLIC "${PROJECT_SOURCE_DIR}/third_party/bearssl/inc"
-	PRIVATE
-		"${PROJECT_SOURCE_DIR}/third_party/bearssl/src"
-		"${PROJECT_SOURCE_DIR}/engine"
-)
+	target_include_directories(cslic_bearssl
+		PUBLIC "${PROJECT_SOURCE_DIR}/third_party/bearssl/inc"
+		PRIVATE
+			"${PROJECT_SOURCE_DIR}/third_party/bearssl/src"
+			"${PROJECT_SOURCE_DIR}/engine"
+	)
 
-set_target_properties(cslic_bearssl PROPERTIES
-	COMPILE_FLAGS "-m32 -O2 -fno-stack-protector -fno-strict-aliasing"
-	C_STANDARD 99
-)
+	set_target_properties(cslic_bearssl PROPERTIES
+		COMPILE_FLAGS "-m32 -O2 -fno-stack-protector -fno-strict-aliasing"
+		C_STANDARD 99
+	)
 
-add_library(cslic_monocypher STATIC
-	"${PROJECT_SOURCE_DIR}/third_party/monocypher/monocypher.c"
-	"${PROJECT_SOURCE_DIR}/third_party/monocypher/monocypher-ed25519.c"
-)
+	add_library(cslic_monocypher STATIC
+		"${PROJECT_SOURCE_DIR}/third_party/monocypher/monocypher.c"
+		"${PROJECT_SOURCE_DIR}/third_party/monocypher/monocypher-ed25519.c"
+	)
 
-target_include_directories(cslic_monocypher
-	PUBLIC "${PROJECT_SOURCE_DIR}/third_party/monocypher"
-)
+	target_include_directories(cslic_monocypher
+		PUBLIC "${PROJECT_SOURCE_DIR}/third_party/monocypher"
+	)
 
-set_target_properties(cslic_monocypher PROPERTIES
-	COMPILE_FLAGS "-m32 -O2 -fno-stack-protector -fno-strict-aliasing"
-	C_STANDARD 99
-)
+	set_target_properties(cslic_monocypher PROPERTIES
+		COMPILE_FLAGS "-m32 -O2 -fno-stack-protector -fno-strict-aliasing"
+		C_STANDARD 99
+	)
+endif()
 
 if (CMAKE_BUILD_TYPE MATCHES Unittests)
 	if (NOT TARGET cppunitlite)
@@ -316,9 +334,14 @@ target_include_directories(engine PRIVATE
 	${PROJECT_BZIP2_DIR}
 	${PROJECT_CPPUNITLITE_DIR}
 	${PROJECT_PUBLIC_DIR}
-	"${PROJECT_SOURCE_DIR}/third_party/bearssl/inc"
-	"${PROJECT_SOURCE_DIR}/third_party/monocypher"
 )
+
+if (CSLIC_ENABLED)
+	target_include_directories(engine PRIVATE
+		"${PROJECT_SOURCE_DIR}/third_party/bearssl/inc"
+		"${PROJECT_SOURCE_DIR}/third_party/monocypher"
+	)
+endif()
 
 target_compile_definitions(engine PRIVATE
 	SWDS
@@ -340,13 +363,23 @@ target_compile_definitions(engine PRIVATE
 	_unlink=unlink
 	_vsnprintf=vsnprintf
 	_vsnwprintf=vswprintf
-	CSLIC_CUSTOMER_CODE="${CSLIC_CUSTOMER_CODE}"
-	CSLIC_BUILD_CODE="${CSLIC_BUILD_CODE}"
-	CSLIC_ENGINE_VERSION="${CSLIC_ENGINE_VERSION}"
 
 	$<$<CONFIG:Unittests>:
 	REHLDS_UNIT_TESTS REHLDS_SSE REHLDS_JIT>
 )
+
+if (CSLIC_ENABLED)
+	target_compile_definitions(engine PRIVATE
+		CSLIC_ENABLED=1
+		CSLIC_CUSTOMER_CODE="${CSLIC_CUSTOMER_CODE}"
+		CSLIC_BUILD_CODE="${CSLIC_BUILD_CODE}"
+		CSLIC_ENGINE_VERSION="${CSLIC_ENGINE_VERSION}"
+	)
+endif()
+
+if (SV_RUNTIME_PORT)
+	target_compile_definitions(engine PRIVATE SV_RUNTIME_PORT=1)
+endif()
 
 target_sources(engine PRIVATE
 	${COMMON_SRCS}
@@ -363,9 +396,14 @@ target_link_libraries(engine PRIVATE
 	aelf32
 	bzip2
 	steam_api
-	cslic_bearssl
-	cslic_monocypher
 )
+
+if (CSLIC_ENABLED)
+	target_link_libraries(engine PRIVATE
+		cslic_bearssl
+		cslic_monocypher
+	)
+endif()
 
 if (USE_STATIC_LIBSTDC)
 	target_compile_definitions(engine PRIVATE BUILD_STATIC_LIBSTDC)

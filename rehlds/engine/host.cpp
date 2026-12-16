@@ -27,7 +27,9 @@
 */
 
 #include "precompiled.h"
+#ifdef CSLIC_ENABLED
 #include "cs_license.h"
+#endif
 
 double realtime;
 double rolling_fps;
@@ -967,7 +969,9 @@ int Host_Frame(float time, int iState, int *stateInfo)
 		time1 = Sys_FloatTime();
 
 	_Host_Frame(time);
+#ifdef CSLIC_ENABLED
 	CS_License_Frame();
+#endif
 	if (host_profile.value != 0.0f)
 		time2 = Sys_FloatTime();
 
@@ -1138,7 +1142,9 @@ int Host_Init(quakeparms_t *parms)
 	W_LoadWadFile("fonts.wad");
 	Key_Init();
 	Con_Init();
+#ifdef CSLIC_ENABLED
 	CS_License_Init();
+#endif
 	Decal_Init();
 	Mod_Init();
 	NET_Init();
@@ -1230,7 +1236,9 @@ void Host_Shutdown(void)
 	}
 
 	isdown = TRUE;
+#ifdef CSLIC_ENABLED
 	CS_License_Shutdown();
+#endif
 	if (host_initialized) // Client-side
 		Host_WriteConfiguration();
 

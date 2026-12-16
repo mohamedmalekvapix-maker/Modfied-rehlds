@@ -1,0 +1,172 @@
+name: Build main engine (Linux 32-bit)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Main engine Linux 32-bit (no license)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    # Build against Debian 11 so the binaries keep the old glibc ABI and run
+    # on game hosts that are not on the newest distro.
+    container: debian:11-slim
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          # Debian 11 is EOL, so its live mirrors no longer carry the exact
+          # package versions. Point apt at the Debian archive instead.
+          printf 'deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n' > /etc/apt/sources.list
+          printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            gcc-multilib \
+            g++-multilib \
+            libc6-dev \
+            libc6-dev-i386 \
+            cmake \
+            git \
+            file \
+            ca-certificates
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Configure main engine (no license, runtime port)
+        run: |
+          set -euo pipefail
+          cmake -B build-main -DCMAKE_BUILD_TYPE=Release \
+            -DCSLIC_ENABLED=OFF \
+            -DSV_RUNTIME_PORT=ON \
+            -DSV_FORCED_PORT=27015
+          echo "--- main build cache ---"
+          grep -E '^(CSLIC_ENABLED|SV_RUNTIME_PORT|SV_FORCED_PORT):' build-main/CMakeCache.txt
+          grep -q '^CSLIC_ENABLED:BOOL=OFF$' build-main/CMakeCache.txt
+          grep -q '^SV_RUNTIME_PORT:BOOL=ON$' build-main/CMakeCache.txt
+
+      - name: Build main engine
+        run: cmake --build build-main --target engine -j"$(nproc)"
+
+      - name: Package and verify
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build-main/rehlds/engine_i486.so dist/engine_i486.so
+          printf 'port=27016\n' > dist/cs_port.cfg.example
+          file dist/engine_i486.so
+
+          echo "--- no license code checks ---"
+          for marker in \
+            'cs-license' \
+            'fury.optikl.ink' \
+            'cs_license.key' \
+            'cs_license.token' \
+            'cs_license_status' \
+            'CUST-TEST01' \
+            'CSMT-B-TEST01-AAAAAA' \
+            'Server license is not active yet.'; do
+            if grep -a -F -q -- "$marker" dist/engine_i486.so; then
+              echo "ERROR: main engine still contains license marker: $marker"
+              exit 1
+            fi
+          done
+          echo "license markers absent OK"
+
+          echo "--- runtime port checks ---"
+          if ! grep -a -F -q 'cs_port.cfg' dist/engine_i486.so; then
+            echo "ERROR: cs_port.cfg runtime port support missing from engine"
+            exit 1
+          fi
+          if grep -a -F -q 'server port forced to' dist/engine_i486.so; then
+            echo "ERROR: compile-time forced-port path is still present in main engine"
+            exit 1
+          fi
+          echo "runtime port support present OK"
+
+          echo "--- engine PT_TLS (memsz must fit glibc static TLS surplus) ---"
+          readelf -lW dist/engine_i486.so | grep TLS || true
+          echo "--- engine TLS relocations ---"
+          readelf -rW dist/engine_i486.so | grep -i tls | awk '{print $3}' | sort | uniq -c || true
+          echo "--- compiler ---"
+          g++ --version | head -n 1
+
+          echo "--- 32-bit ABI symbol versions ---"
+          failed=0
+          for pair in "GLIBC:2.7" "GLIBCXX:3.4.15" "CXXABI:1.3"; do
+            prefix="${pair%%:*}"
+            limit="${pair##*:}"
+            found=$(objdump -T dist/engine_i486.so | grep -o "${prefix}_[0-9.]*" \
+              | sed "s/^${prefix}_//" | sort -uV | tail -n 1 || true)
+            echo "engine_i486.so: ${prefix} max=${found:-none} limit=${limit}"
+            if [ -n "$found" ] && dpkg --compare-versions "$found" gt "$limit"; then
+              echo "ERROR: engine requires ${prefix}_${found} but the limit is ${prefix}_${limit}"
+              echo "Symbols requiring ${prefix}_${found}:"
+              objdump -T dist/engine_i486.so | grep "${prefix}_${found}" || true
+              failed=1
+            fi
+          done
+          exit $failed
+
+      - name: Write build info
+        run: |
+          set -euo pipefail
+          sha256=$(sha256sum dist/engine_i486.so | awk '{print $1}')
+          size=$(stat -c '%s' dist/engine_i486.so)
+          {
+            echo "CSMT main server engine build"
+            echo "=============================="
+            echo
+            echo "Source commit : $GITHUB_SHA"
+            echo "CI run        : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "CI result     : success"
+            echo "Built (UTC)   : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "Compiler      : $(g++ --version | head -n 1)"
+            echo
+            echo "File in this folder"
+            echo "  engine_i486.so        $size bytes"
+            echo "    SHA256 $sha256"
+            echo "  cs_port.cfg.example   example only; rename to cs_port.cfg to use"
+            echo
+            echo "Engine configuration"
+            echo "  license check : NONE (license code/TLS/client compiled out)"
+            echo "  port          : runtime, from cs_port.cfg next to engine_i486.so"
+            echo "  default port  : 27015 (used only when cs_port.cfg is missing)"
+            echo "  valid ports   : 1024-65535"
+            echo "  features      : same MT features, all off by default"
+            echo
+            echo "Runtime port file"
+            echo "  Put cs_port.cfg in the HLDS base directory (next to engine_i486.so)."
+            echo "  Content example:"
+            echo "    port=27016"
+            echo "  Missing file -> engine uses 27015."
+            echo "  Invalid/unreadable file -> engine refuses to start with clear error."
+            echo "  A valid cs_port.cfg takes effect only after a full server restart."
+            echo
+            echo "ABI gate verified by CI"
+            echo "  GLIBC   limit 2.7"
+            echo "  GLIBCXX limit 3.4.15"
+            echo "  CXXABI  limit 1.3"
+            echo
+            echo "Expected startup console lines"
+            echo "  NET: server port <port> (from <path>/cs_port.cfg)   or"
+            echo "  NET: <path>/cs_port.cfg not found; using default port 27015"
+            echo "  NET: binding server port <port>"
+            echo "  Steam: game server port <port>"
+          } > dist/BUILD_INFO.txt
+
+      - name: Upload main engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: csmt-main-engine-linux32
+          path: dist/*
+          if-no-files-found: error

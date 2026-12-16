@@ -26,6 +26,12 @@
 *
 */
 
+#ifdef SV_RUNTIME_PORT
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#endif
+
 #include "precompiled.h"
 #include "mt_mapload.h"
 #include "forced_port.h"
@@ -33,6 +39,191 @@
 #ifndef _WIN32
 #include <pthread.h>
 #endif
+
+#ifdef SV_RUNTIME_PORT
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+
+#define SV_PORT_CONFIG_FILE "cs_port.cfg"
+
+static int s_runtime_server_port = SV_FORCED_PORT;
+
+static void NET_ResolvePortConfigDir(char *dst, size_t cap)
+{
+	Dl_info info;
+	const char *name = NULL;
+
+	if (dladdr((void *)(size_t)&NET_ResolvePortConfigDir, &info) != 0)
+		name = info.dli_fname;
+
+	if (!name || !name[0])
+	{
+		snprintf(dst, cap, ".");
+		return;
+	}
+
+	snprintf(dst, cap, "%s", name);
+	char *slash = strrchr(dst, '/');
+	if (slash)
+	{
+		if (slash == dst)
+			slash[1] = 0;
+		else
+			*slash = 0;
+	}
+	else
+	{
+		snprintf(dst, cap, ".");
+	}
+}
+
+static char *NET_TrimPortText(char *s)
+{
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+		s++;
+
+	size_t len = strlen(s);
+	while (len > 0)
+	{
+		char c = s[len - 1];
+		if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+			break;
+		s[--len] = 0;
+	}
+	return s;
+}
+
+static void NET_LoadPortConfig(void)
+{
+	char dir[768];
+	char path[1024];
+	NET_ResolvePortConfigDir(dir, sizeof(dir));
+	if (strcmp(dir, ".") == 0)
+		snprintf(path, sizeof(path), "./%s", SV_PORT_CONFIG_FILE);
+	else
+		snprintf(path, sizeof(path), "%s/%s", dir, SV_PORT_CONFIG_FILE);
+
+	FILE *f = fopen(path, "rb");
+	if (!f)
+	{
+		if (errno == ENOENT)
+		{
+			s_runtime_server_port = SV_FORCED_PORT;
+			Con_Printf("NET: %s not found; using default port %d\n",
+				path, s_runtime_server_port);
+			return;
+		}
+		Sys_Error("Cannot open %s: %s", path, strerror(errno));
+	}
+
+	char line[256];
+	int lineNo = 0;
+	int found = 0;
+	int parsedPort = 0;
+
+	while (fgets(line, sizeof(line), f))
+	{
+		lineNo++;
+		if (!strchr(line, '\n') && !feof(f))
+		{
+			fclose(f);
+			Sys_Error("Invalid %s (line %d is too long)", path, lineNo);
+		}
+
+		char *s = line;
+		if (lineNo == 1 &&
+			(unsigned char)s[0] == 0xEF &&
+			(unsigned char)s[1] == 0xBB &&
+			(unsigned char)s[2] == 0xBF)
+			s += 3;
+		s = NET_TrimPortText(s);
+		if (*s == 0 || *s == '#' || *s == ';')
+			continue;
+
+		char *comment = strpbrk(s, "#;");
+		if (comment)
+			*comment = 0;
+		s = NET_TrimPortText(s);
+		if (*s == 0)
+			continue;
+
+		char *eq = strchr(s, '=');
+		if (!eq)
+		{
+			fclose(f);
+			Sys_Error("Invalid %s (line %d): expected port=<number>", path, lineNo);
+		}
+		*eq = 0;
+		char *key = NET_TrimPortText(s);
+		char *val = NET_TrimPortText(eq + 1);
+
+		if (strcasecmp(key, "port") != 0)
+		{
+			fclose(f);
+			Sys_Error("Invalid %s (line %d): unknown option '%s'", path, lineNo, key);
+		}
+		if (*val == 0)
+		{
+			fclose(f);
+			Sys_Error("Invalid %s (line %d): missing port number", path, lineNo);
+		}
+
+		long value = 0;
+		for (const char *p = val; *p; p++)
+		{
+			if (*p < '0' || *p > '9')
+			{
+				fclose(f);
+				Sys_Error("Invalid %s (line %d): port must be a number from 1024 to 65535",
+					path, lineNo);
+			}
+			value = value * 10 + (*p - '0');
+			if (value > 65535)
+			{
+				fclose(f);
+				Sys_Error("Invalid %s (line %d): port must be a number from 1024 to 65535",
+					path, lineNo);
+			}
+		}
+		if (value < 1024 || value > 65535)
+		{
+			fclose(f);
+			Sys_Error("Invalid %s (line %d): port must be a number from 1024 to 65535",
+				path, lineNo);
+		}
+
+		parsedPort = (int)value;
+		found = 1;
+	}
+
+	if (ferror(f))
+	{
+		int err = errno;
+		fclose(f);
+		Sys_Error("Cannot read %s: %s", path, strerror(err));
+	}
+	fclose(f);
+
+	if (!found)
+		Sys_Error("Invalid %s: missing port=<number>", path);
+
+	s_runtime_server_port = parsedPort;
+	Con_Printf("NET: server port %d (from %s)\n", s_runtime_server_port, path);
+}
+
+#endif // SV_RUNTIME_PORT
+
+int SV_GetConfiguredPort(void)
+{
+#ifdef SV_RUNTIME_PORT
+	return s_runtime_server_port;
+#else
+	return SV_FORCED_PORT;
+#endif
+}
 
 qboolean net_thread_initialized;
 
@@ -1957,15 +2148,22 @@ void NET_OpenIP()
 
 	if (ip_sockets[NS_SERVER] == INV_SOCK)
 	{
+		int port = SV_GetConfiguredPort();
+
+#ifdef SV_RUNTIME_PORT
+		// Main engine: the port was resolved once in NET_Init() from
+		// cs_port.cfg (or the 27015 default). Socket bind and Steam use the
+		// same value.
+		Con_Printf("NET: binding server port %d\n", port);
+#else
 		// Option B: the server port is pinned at compile time. All port cvars
 		// and launcher arguments are ignored so the bind port can never
 		// change. The default build pins 27015; a build made with
 		// -DSV_FORCED_PORT=27016 runs a test server on the same IP.
 		// Values seen here are printed for diagnostics only.
-		int port = SV_FORCED_PORT;
-
 		Con_Printf("NET: server port forced to %d (ip_hostport=%.0f hostport=%.0f port=%.0f)\n",
 			port, iphostport.value, hostport.value, defport.value);
+#endif
 
 		char portString[16];
 		Q_snprintf(portString, sizeof(portString), "%d", port);
@@ -2369,8 +2567,20 @@ void NET_Init()
 	if (COM_CheckParm("-noip"))
 		noip = TRUE;
 
+#ifdef SV_RUNTIME_PORT
+	// Main engine: resolve the port once from cs_port.cfg next to
+	// engine_i486.so. Missing file uses SV_FORCED_PORT (27015); a malformed
+	// or unreadable file stops startup with a clear error.
+	NET_LoadPortConfig();
+	char runtimePortString[16];
+	Q_snprintf(runtimePortString, sizeof(runtimePortString), "%d", s_runtime_server_port);
+	Cvar_DirectSet(&iphostport, "0");
+	Cvar_DirectSet(&hostport, runtimePortString);
+	Cvar_DirectSet(&defport, runtimePortString);
+#else
 	// Option B: the server port is pinned by SV_FORCED_PORT in NET_OpenIP(),
 	// so the launcher's -port argument is intentionally not applied here.
+#endif
 
 	int clockwindow_ = COM_CheckParm("-clockwindow");
 	if (clockwindow_)

@@ -1,11 +1,19 @@
 #pragma once
 
-// Option B: the engine pins its server bind port and Steam game port at
-// compile time instead of trusting the launcher or port cvars.
+// Server port selection.
 //
-// The production build pins 27015. A second build with
-// -DSV_FORCED_PORT=27016 produces an otherwise identical engine that can run
-// a test server on the same IP without taking the live server's port.
+// Customer builds (SV_RUNTIME_PORT not defined) pin the server bind port and
+// Steam game port at compile time with SV_FORCED_PORT. The default build pins
+// 27015; -DSV_FORCED_PORT=27016 builds a separate customer/test engine.
+//
+// Main server builds (-DSV_RUNTIME_PORT=1) use SV_FORCED_PORT only as the
+// fallback default. At startup NET_Init() reads cs_port.cfg from the HLDS
+// base directory (next to engine_i486.so). A missing file uses the fallback
+// default; an invalid or unreadable file stops startup with an error.
 #ifndef SV_FORCED_PORT
 #define SV_FORCED_PORT 27015
 #endif
+
+// Returns the port resolved for this process. Socket binding (NET_OpenIP) and
+// Steam registration (CSteam3Server::Activate) both use this same value.
+int SV_GetConfiguredPort(void);

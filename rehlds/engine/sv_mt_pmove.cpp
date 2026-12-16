@@ -28,7 +28,9 @@
 
 #include "precompiled.h"
 #include "sv_mt_pmove.h"
+#ifdef CSLIC_ENABLED
 #include "cs_license.h"
+#endif
 
 // Thread pool used to evaluate pfnPM_Move for several clients at once.
 //
@@ -233,7 +235,11 @@ sv_mt_pm_job_s *SV_MT_PM_CurrentJob(void) { return NULL; }
 
 bool SV_MT_PM_Enabled(void)
 {
+#ifdef CSLIC_ENABLED
 	return sv_mt_pmove.value != 0.0f && CS_License_MTAllowed() != 0;
+#else
+	return sv_mt_pmove.value != 0.0f;
+#endif
 }
 
 void SV_MT_PM_QueueSound(sv_mt_pm_job_s *job, int channel, const char *sample,
