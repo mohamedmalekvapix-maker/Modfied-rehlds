@@ -38,10 +38,16 @@ set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "")
 # second server on the same IP.
 #
 # The main server engine (built with -DSV_RUNTIME_PORT=ON) uses SV_FORCED_PORT
-# only as the fallback default and reads the actual port from cs_port.cfg next
-# to engine_i486.so at startup.
-set(SV_FORCED_PORT "27015" CACHE STRING "Game port pinned by this engine build (or runtime default)")
+# only as the fallback default (27017 unless overridden) and reads the actual
+# port and optional extra_ports from cs_port.cfg next to engine_i486.so at
+# startup.
 option(SV_RUNTIME_PORT "Read the server bind/Steam port from cs_port.cfg at startup" OFF)
+if (SV_RUNTIME_PORT)
+	set(_sv_forced_port_default "27017")
+else()
+	set(_sv_forced_port_default "27015")
+endif()
+set(SV_FORCED_PORT "${_sv_forced_port_default}" CACHE STRING "Game port pinned by this engine build (or runtime default)")
 
 # Customer license gate. ON keeps the existing customer/test behavior. The
 # main server build passes -DCSLIC_ENABLED=OFF so no license code, strings,

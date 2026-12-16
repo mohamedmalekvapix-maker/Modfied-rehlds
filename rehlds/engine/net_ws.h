@@ -79,6 +79,9 @@ typedef struct packetlag_s
 	float receivedTime;
 	struct packetlag_s *pNext;
 	struct packetlag_s *pPrev;
+#ifdef SV_RUNTIME_PORT
+	int server_slot;
+#endif
 } packetlag_t;
 
 typedef struct net_messages_s
@@ -88,6 +91,9 @@ typedef struct net_messages_s
 	unsigned char *buffer;
 	netadr_t from;
 	int buffersize;
+#ifdef SV_RUNTIME_PORT
+	int server_slot;
+#endif
 } net_messages_t;
 
 // Split long packets. Anything over 1460 is failing on some routers.
@@ -190,6 +196,10 @@ void NET_FlushSocket(netsrc_t sock);
 qboolean NET_GetLong(unsigned char *pData, int size, int *outSize);
 qboolean NET_QueuePacket(netsrc_t sock);
 int NET_Sleep();
+#ifdef SV_RUNTIME_PORT
+int NET_GetRecvServerSlot(void);
+void NET_GetLocalAdrForSlot(int slot, netadr_t *adr);
+#endif
 void NET_StartThread();
 void NET_StopThread();
 void *net_malloc(size_t size);

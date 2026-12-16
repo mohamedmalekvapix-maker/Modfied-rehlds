@@ -49,11 +49,12 @@ jobs:
           cmake -B build-main -DCMAKE_BUILD_TYPE=Release \
             -DCSLIC_ENABLED=OFF \
             -DSV_RUNTIME_PORT=ON \
-            -DSV_FORCED_PORT=27015
+            -DSV_FORCED_PORT=27017
           echo "--- main build cache ---"
           grep -E '^(CSLIC_ENABLED|SV_RUNTIME_PORT|SV_FORCED_PORT):' build-main/CMakeCache.txt
           grep -q '^CSLIC_ENABLED:BOOL=OFF$' build-main/CMakeCache.txt
           grep -q '^SV_RUNTIME_PORT:BOOL=ON$' build-main/CMakeCache.txt
+          grep -q '^SV_FORCED_PORT:STRING=27017$' build-main/CMakeCache.txt
 
       - name: Build main engine
         run: cmake --build build-main --target engine -j"$(nproc)"
@@ -64,7 +65,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp build-main/rehlds/engine_i486.so dist/engine_i486.so
-          printf 'port=27016\n' > dist/cs_port.cfg.example
+          printf 'port=27017\n# Optional extra entry ports sharing this server (up to 8):\n# extra_ports=27018,27019\n' > dist/cs_port.cfg.example
           file dist/engine_i486.so
 
           echo "--- no license code checks ---"
@@ -89,11 +90,19 @@ jobs:
             echo "ERROR: cs_port.cfg runtime port support missing from engine"
             exit 1
           fi
+          if ! grep -a -F -q 'extra_ports' dist/engine_i486.so; then
+            echo "ERROR: multi-port extra_ports support missing from engine"
+            exit 1
+          fi
+          if ! grep -a -F -q "Couldn't allocate extra server IP port" dist/engine_i486.so; then
+            echo "ERROR: extra port bind failure message missing from engine"
+            exit 1
+          fi
           if grep -a -F -q 'server port forced to' dist/engine_i486.so; then
             echo "ERROR: compile-time forced-port path is still present in main engine"
             exit 1
           fi
-          echo "runtime port support present OK"
+          echo "runtime port and multi-port support present OK"
 
           echo "--- engine PT_TLS (memsz must fit glibc static TLS surplus) ---"
           readelf -lW dist/engine_i486.so | grep TLS || true
@@ -143,7 +152,8 @@ jobs:
             echo "Engine configuration"
             echo "  license check : NONE (license code/TLS/client compiled out)"
             echo "  port          : runtime, from cs_port.cfg next to engine_i486.so"
-            echo "  default port  : 27015 (used only when cs_port.cfg is missing)"
+            echo "  default port  : 27017 (used only when cs_port.cfg is missing)"
+            echo "  extra ports   : optional, up to 8, share the same server instance"
             echo "  valid ports   : 1024-65535"
             echo "  features      : same MT features, all off by default"
             echo
@@ -151,8 +161,14 @@ jobs:
             echo "  Put cs_port.cfg in the HLDS base directory (next to engine_i486.so)."
             echo "  Content example:"
             echo "    port=27016"
-            echo "  Missing file -> engine uses 27015."
-            echo "  Invalid/unreadable file -> engine refuses to start with clear error."
+            echo "    extra_ports=27018,27019"
+            echo "  port= is the primary port (Steam Internet listing uses it)."
+            echo "  extra_ports= is optional, comma-separated, maximum 8 entries."
+            echo "  Extra ports share slots/map/scoreboard with the primary port and"
+            echo "  work for direct connect and Steam favorites/manual queries; they"
+            echo "  are not separately listed in the Steam Internet browser."
+            echo "  Missing file -> engine uses default 27017."
+            echo "  Invalid/duplicate/busy port -> engine refuses to start with clear error."
             echo "  A valid cs_port.cfg takes effect only after a full server restart."
             echo
             echo "ABI gate verified by CI"
@@ -162,8 +178,10 @@ jobs:
             echo
             echo "Expected startup console lines"
             echo "  NET: server port <port> (from <path>/cs_port.cfg)   or"
-            echo "  NET: <path>/cs_port.cfg not found; using default port 27015"
+            echo "  NET: <path>/cs_port.cfg not found; using default port 27017"
+            echo "  NET: extra server ports <p1>,<p2> (from <path>/cs_port.cfg)"
             echo "  NET: binding server port <port>"
+            echo "  NET: extra server port <port> bound"
             echo "  Steam: game server port <port>"
           } > dist/BUILD_INFO.txt
 

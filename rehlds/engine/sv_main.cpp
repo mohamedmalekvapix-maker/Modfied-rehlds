@@ -2955,11 +2955,27 @@ NOXREF void SVC_InfoString(void)
 	if (noip && !noipx)
 		Q_strncpy(address, NET_AdrToString(net_local_ipx_adr), 255);
 	else
+	{
+#ifdef SV_RUNTIME_PORT
+		netadr_t queryAdr;
+		NET_GetLocalAdrForSlot(NET_GetRecvServerSlot(), &queryAdr);
+		Q_strncpy(address, NET_AdrToString(queryAdr), 255);
+#else
 		Q_strncpy(address, NET_AdrToString(net_local_adr), 255);
+#endif
+	}
 
 	Q_strcpy(szOS, "w");
 #else
+#ifdef SV_RUNTIME_PORT
+	{
+		netadr_t queryAdr;
+		NET_GetLocalAdrForSlot(NET_GetRecvServerSlot(), &queryAdr);
+		Q_strncpy(address, NET_AdrToString(queryAdr), 255);
+	}
+#else
 	Q_strncpy(address, NET_AdrToString(net_local_adr), 255);
+#endif
 	Q_strcpy(szOS, "l");
 
 #endif // _WIN32
@@ -3066,7 +3082,15 @@ NOXREF void SVC_Info(qboolean bDetailed)
 		MSG_WriteString(&buf, "LOOPBACK");
 	}
 	else
+	{
+#ifdef SV_RUNTIME_PORT
+		netadr_t queryAdr;
+		NET_GetLocalAdrForSlot(NET_GetRecvServerSlot(), &queryAdr);
+		MSG_WriteString(&buf, NET_AdrToString(queryAdr));
+#else
 		MSG_WriteString(&buf, NET_AdrToString(net_local_adr));
+#endif
+	}
 
 	MSG_WriteString(&buf, Cvar_VariableString("hostname"));
 	MSG_WriteString(&buf, g_psv.name);
