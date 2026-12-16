@@ -43,6 +43,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Configure main engine (no license, runtime port)
+        shell: bash
         run: |
           set -euo pipefail
           cmake -B build-main -DCMAKE_BUILD_TYPE=Release \
@@ -58,6 +59,7 @@ jobs:
         run: cmake --build build-main --target engine -j"$(nproc)"
 
       - name: Package and verify
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -118,6 +120,7 @@ jobs:
           exit $failed
 
       - name: Write build info
+        shell: bash
         run: |
           set -euo pipefail
           sha256=$(sha256sum dist/engine_i486.so | awk '{print $1}')
