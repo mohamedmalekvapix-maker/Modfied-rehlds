@@ -6,8 +6,6 @@ on:
     branches:
       - master
       - main
-      - mt-base
-      - mt-experiment
     paths-ignore:
       - '**.md'
 
@@ -66,10 +64,6 @@ jobs:
           cp build/rehlds/filesystem/FileSystem_Stdio/filesystem_stdio.so dist/ || true
           file dist/engine_i486.so
           file dist/hlds_linux
-          echo "--- engine PT_TLS (memsz must fit glibc static TLS surplus) ---"
-          readelf -lW dist/engine_i486.so | grep TLS || true
-          echo "--- engine TLS relocations ---"
-          readelf -rW dist/engine_i486.so | grep -i tls | awk '{print $3}' | sort | uniq -c || true
 
       - name: Build second engine pinned to port 27016
         run: |
@@ -78,8 +72,6 @@ jobs:
           cmake --build build-27016 --target engine -j"$(nproc)"
           cp build-27016/rehlds/engine_i486.so dist/engine_i486_test27016.so
           file dist/engine_i486_test27016.so
-          echo "--- test engine PT_TLS ---"
-          readelf -lW dist/engine_i486_test27016.so | grep TLS || true
           if cmp -s dist/engine_i486.so dist/engine_i486_test27016.so; then
             echo "ERROR: test engine is identical to the production engine"
             exit 1

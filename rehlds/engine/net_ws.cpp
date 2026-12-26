@@ -26,283 +26,12 @@
 *
 */
 
-#ifdef SV_RUNTIME_PORT
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE 1
-#endif
-#endif
-
 #include "precompiled.h"
-#include "mt_mapload.h"
 #include "forced_port.h"
-
-#ifndef _WIN32
-#include <pthread.h>
-#endif
-
-#ifdef SV_RUNTIME_PORT
-#include <dlfcn.h>
-#include <errno.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
-#include <strings.h>
-
-#define SV_PORT_CONFIG_FILE "cs_port.cfg"
-#define SV_MAX_EXTRA_PORTS 8
-
-static int s_runtime_server_port = SV_FORCED_PORT;
-static int s_runtime_extra_ports[SV_MAX_EXTRA_PORTS];
-static int s_runtime_extra_port_count = 0;
-
-static void NET_ResolvePortConfigDir(char *dst, size_t cap)
-{
-	Dl_info info;
-	const char *name = NULL;
-
-	if (dladdr((void *)(size_t)&NET_ResolvePortConfigDir, &info) != 0)
-		name = info.dli_fname;
-
-	if (!name || !name[0])
-	{
-		snprintf(dst, cap, ".");
-		return;
-	}
-
-	snprintf(dst, cap, "%s", name);
-	char *slash = strrchr(dst, '/');
-	if (slash)
-	{
-		if (slash == dst)
-			slash[1] = 0;
-		else
-			*slash = 0;
-	}
-	else
-	{
-		snprintf(dst, cap, ".");
-	}
-}
-
-static char *NET_TrimPortText(char *s)
-{
-	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
-		s++;
-
-	size_t len = strlen(s);
-	while (len > 0)
-	{
-		char c = s[len - 1];
-		if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
-			break;
-		s[--len] = 0;
-	}
-	return s;
-}
-
-static void NET_PortConfigError(FILE *f, const char *fmt, ...)
-{
-	char message[512];
-	va_list argptr;
-
-	va_start(argptr, fmt);
-	Q_vsnprintf(message, sizeof(message), fmt, argptr);
-	va_end(argptr);
-
-	if (f)
-		fclose(f);
-	Sys_Error("%s", message);
-}
-
-static bool NET_ParsePortNumber(const char *text, int *outPort)
-{
-	long value = 0;
-
-	if (!text || *text == 0)
-		return false;
-
-	for (const char *p = text; *p; p++)
-	{
-		if (*p < '0' || *p > '9')
-			return false;
-		value = value * 10 + (*p - '0');
-		if (value > 65535)
-			return false;
-	}
-
-	if (value < 1024 || value > 65535)
-		return false;
-
-	*outPort = (int)value;
-	return true;
-}
-
-static void NET_LoadPortConfig(void)
-{
-	char dir[768];
-	char path[1024];
-	NET_ResolvePortConfigDir(dir, sizeof(dir));
-	if (strcmp(dir, ".") == 0)
-		snprintf(path, sizeof(path), "./%s", SV_PORT_CONFIG_FILE);
-	else
-		snprintf(path, sizeof(path), "%s/%s", dir, SV_PORT_CONFIG_FILE);
-
-	FILE *f = fopen(path, "rb");
-	if (!f)
-	{
-		if (errno == ENOENT)
-		{
-			s_runtime_server_port = SV_FORCED_PORT;
-			s_runtime_extra_port_count = 0;
-			Con_Printf("NET: %s not found; using default port %d\n",
-				path, s_runtime_server_port);
-			return;
-		}
-		Sys_Error("Cannot open %s: %s", path, strerror(errno));
-	}
-
-	char line[256];
-	int lineNo = 0;
-	int foundPort = 0;
-	int foundExtraPorts = 0;
-	int parsedPort = 0;
-	int parsedExtras[SV_MAX_EXTRA_PORTS];
-	int parsedExtraCount = 0;
-
-	while (fgets(line, sizeof(line), f))
-	{
-		lineNo++;
-		if (!strchr(line, '\n') && !feof(f))
-			NET_PortConfigError(f, "Invalid %s (line %d is too long)", path, lineNo);
-
-		char *s = line;
-		if (lineNo == 1 &&
-			(unsigned char)s[0] == 0xEF &&
-			(unsigned char)s[1] == 0xBB &&
-			(unsigned char)s[2] == 0xBF)
-			s += 3;
-		s = NET_TrimPortText(s);
-		if (*s == 0 || *s == '#' || *s == ';')
-			continue;
-
-		char *comment = strpbrk(s, "#;");
-		if (comment)
-			*comment = 0;
-		s = NET_TrimPortText(s);
-		if (*s == 0)
-			continue;
-
-		char *eq = strchr(s, '=');
-		if (!eq)
-			NET_PortConfigError(f, "Invalid %s (line %d): expected port=<number> or extra_ports=<p1>,<p2>", path, lineNo);
-		*eq = 0;
-		char *key = NET_TrimPortText(s);
-		char *val = NET_TrimPortText(eq + 1);
-
-		if (strcasecmp(key, "port") == 0)
-		{
-			if (foundPort)
-				NET_PortConfigError(f, "Invalid %s (line %d): duplicate 'port' option", path, lineNo);
-			if (*val == 0)
-				NET_PortConfigError(f, "Invalid %s (line %d): missing port number", path, lineNo);
-
-			int value = 0;
-			if (!NET_ParsePortNumber(val, &value))
-				NET_PortConfigError(f, "Invalid %s (line %d): port must be a number from 1024 to 65535", path, lineNo);
-
-			parsedPort = value;
-			foundPort = 1;
-		}
-		else if (strcasecmp(key, "extra_ports") == 0)
-		{
-			if (foundExtraPorts)
-				NET_PortConfigError(f, "Invalid %s (line %d): duplicate 'extra_ports' option", path, lineNo);
-			if (*val == 0)
-				NET_PortConfigError(f, "Invalid %s (line %d): missing extra port list", path, lineNo);
-
-			foundExtraPorts = 1;
-			char *p = val;
-			while (true)
-			{
-				char *comma = strchr(p, ',');
-				if (comma)
-					*comma = 0;
-				char *entry = NET_TrimPortText(p);
-				if (*entry == 0)
-					NET_PortConfigError(f, "Invalid %s (line %d): empty port in extra_ports", path, lineNo);
-				if (parsedExtraCount >= SV_MAX_EXTRA_PORTS)
-					NET_PortConfigError(f, "Invalid %s (line %d): too many extra ports (maximum %d)", path, lineNo, SV_MAX_EXTRA_PORTS);
-
-				int value = 0;
-				if (!NET_ParsePortNumber(entry, &value))
-					NET_PortConfigError(f, "Invalid %s (line %d): extra port '%s' must be a number from 1024 to 65535", path, lineNo, entry);
-
-				for (int i = 0; i < parsedExtraCount; i++)
-				{
-					if (parsedExtras[i] == value)
-						NET_PortConfigError(f, "Invalid %s (line %d): duplicate extra port %d", path, lineNo, value);
-				}
-
-				parsedExtras[parsedExtraCount++] = value;
-				if (!comma)
-					break;
-				p = comma + 1;
-			}
-		}
-		else
-		{
-			NET_PortConfigError(f, "Invalid %s (line %d): unknown option '%s'", path, lineNo, key);
-		}
-	}
-
-	if (ferror(f))
-	{
-		int err = errno;
-		fclose(f);
-		Sys_Error("Cannot read %s: %s", path, strerror(err));
-	}
-	fclose(f);
-
-	if (!foundPort)
-		Sys_Error("Invalid %s: missing port=<number>", path);
-
-	for (int i = 0; i < parsedExtraCount; i++)
-	{
-		if (parsedExtras[i] == parsedPort)
-			Sys_Error("Invalid %s: extra_ports must not include the main port %d", path, parsedPort);
-	}
-
-	s_runtime_server_port = parsedPort;
-	s_runtime_extra_port_count = parsedExtraCount;
-	for (int i = 0; i < parsedExtraCount; i++)
-		s_runtime_extra_ports[i] = parsedExtras[i];
-
-	Con_Printf("NET: server port %d (from %s)\n", s_runtime_server_port, path);
-	if (s_runtime_extra_port_count > 0)
-	{
-		char extraText[160];
-		extraText[0] = 0;
-		for (int i = 0; i < s_runtime_extra_port_count; i++)
-		{
-			char one[16];
-			snprintf(one, sizeof(one), "%s%d", i == 0 ? "" : ",", s_runtime_extra_ports[i]);
-			if (strlen(extraText) + strlen(one) + 1 >= sizeof(extraText))
-				break;
-			strcat(extraText, one);
-		}
-		Con_Printf("NET: extra server ports %s (from %s)\n", extraText, path);
-	}
-}
-
-#endif // SV_RUNTIME_PORT
 
 int SV_GetConfiguredPort(void)
 {
-#ifdef SV_RUNTIME_PORT
-	return s_runtime_server_port;
-#else
 	return SV_FORCED_PORT;
-#endif
 }
 
 qboolean net_thread_initialized;
@@ -344,86 +73,11 @@ LONGPACKET gNetSplit;
 net_messages_t *messages[NS_MAX];
 net_messages_t *normalqueue;
 
-#ifdef SV_RUNTIME_PORT
-// Extra entry ports share the primary server instance. Slot 0 is always the
-// primary port stored in ip_sockets[NS_SERVER]; slots 1..N map to
-// s_runtime_extra_ports/s_runtime_extra_sockets.
-static SOCKET s_runtime_extra_sockets[SV_MAX_EXTRA_PORTS] = {
-	INV_SOCK, INV_SOCK, INV_SOCK, INV_SOCK, INV_SOCK, INV_SOCK, INV_SOCK, INV_SOCK
-};
-static int s_server_recv_rr = 0;
-static int in_local_slot = 0;
-static int s_net_message_server_slot = 0;
-
-// Remember which local server port last received a packet from each remote
-// address. Replies and later gameplay packets to that remote address are sent
-// back out the same local port, which GoldSrc clients require. The table is a
-// small fixed-size 4-way set-associative cache so lookups stay O(1) on the
-// hot gameplay send path.
-#define NET_REMOTE_PORT_MAP_BUCKETS 1024
-#define NET_REMOTE_PORT_MAP_WAYS 4
-struct net_remote_port_entry_t
-{
-	netadr_t adr;
-	int slot;
-	unsigned long long stamp;
-};
-static net_remote_port_entry_t s_remote_port_map[NET_REMOTE_PORT_MAP_BUCKETS][NET_REMOTE_PORT_MAP_WAYS];
-static unsigned long long s_remote_port_clock = 0;
-#endif // SV_RUNTIME_PORT
-
-#ifndef _WIN32
-struct net_send_job_t
-{
-	netsrc_t sock;
-	netadr_t to;
-	int length;
-	unsigned char *data;
-#ifdef SV_RUNTIME_PORT
-	int serverSlot;
-#endif
-};
-
-// The send queue deliberately avoids the C++ standard threading library.
-// Hosts running the engine often ship an old libstdc++, and std::thread,
-// std::mutex and std::condition_variable require GLIBCXX_3.4.22 or newer.
-// Plain pthreads only depend on the glibc symbols those hosts already have.
-
-static const int NET_SEND_QUEUE_LIMIT = 4096;
-
-static net_send_job_t net_send_queue[NET_SEND_QUEUE_LIMIT];
-static int net_send_head;
-static int net_send_tail;
-static int net_send_count;
-
-static pthread_mutex_t net_send_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t net_send_space_cv = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t net_send_work_cv = PTHREAD_COND_INITIALIZER;
-static pthread_mutex_t net_send_direct_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t net_send_thread;
-static bool net_send_thread_started = false;
-static bool net_send_stop = false;
-static int net_send_fatal_error = 0;
-
-// stats for sv_mt_status
-static int net_send_queued_total = 0;
-static int net_send_worker_total = 0;
-static int net_send_direct_total = 0;
-static int net_send_max_queue = 0;
-
-static void NET_StartSendThread();
-static void NET_StopSendThread();
-#endif // _WIN32
-
 #ifdef _WIN32
 HANDLE hNetThread;
 DWORD dwNetThreadId;
 CRITICAL_SECTION net_cs;
-#else
-static pthread_t hNetThread;
-static pthread_mutex_t net_cs;
-static volatile bool net_thread_stop_requested = false;
-#endif // _WIN32
+#endif
 
 cvar_t net_address = { "net_address", "", 0, 0.0f, NULL };
 cvar_t ipname = { "ip", "localhost", 0, 0.0f, NULL };
@@ -445,8 +99,6 @@ cvar_t ipx_clientport = { "ipx_clientport", "0", 0, 0.0f, NULL };
 
 cvar_t fakelag = { "fakelag", "0.0", 0, 0.0f, NULL };
 cvar_t fakeloss = { "fakeloss", "0.0", 0, 0.0f, NULL };
-cvar_t sv_mt_sendthread = { "sv_mt_sendthread", "0", 0, 0.0f, NULL };
-cvar_t sv_mt_netthread = { "sv_mt_netthread", "0", 0, 0.0f, NULL };
 cvar_t net_graph = { "net_graph", "0", FCVAR_ARCHIVE, 0.0f, NULL };
 cvar_t net_graphwidth = { "net_graphwidth", "150", 0, 0.0f, NULL };
 cvar_t net_scale = { "net_scale", "5", FCVAR_ARCHIVE, 0.0f, NULL };
@@ -459,11 +111,6 @@ void NET_ThreadLock()
 	{
 		EnterCriticalSection(&net_cs);
 	}
-#else
-	if (use_thread && net_thread_initialized)
-	{
-		pthread_mutex_lock(&net_cs);
-	}
 #endif // _WIN32
 }
 
@@ -473,11 +120,6 @@ void NET_ThreadUnlock()
 	if (use_thread && net_thread_initialized)
 	{
 		LeaveCriticalSection(&net_cs);
-	}
-#else
-	if (use_thread && net_thread_initialized)
-	{
-		pthread_mutex_unlock(&net_cs);
 	}
 #endif // _WIN32
 }
@@ -1078,9 +720,6 @@ qboolean NET_LagPacket(qboolean newdata, netsrc_t sock, netadr_t *from, sizebuf_
 		}
 
 		packetlag_t *pNewPacketLag = (packetlag_t *)Mem_ZeroMalloc(sizeof(packetlag_t));
-#ifdef SV_RUNTIME_PORT
-		pNewPacketLag->server_slot = (sock == NS_SERVER) ? in_local_slot : 0;
-#endif
 		NET_AddToLagged(sock, &g_pLagData[sock], pNewPacketLag, from, *data, curtime);
 	}
 
@@ -1100,9 +739,6 @@ qboolean NET_LagPacket(qboolean newdata, netsrc_t sock, netadr_t *from, sizebuf_
 	NET_RemoveFromPacketList(pPacket);
 	NET_TransferRawData(&in_message, pPacket->pPacketData, pPacket->nSize);
 	Q_memcpy(&in_from, &pPacket->net_from_, sizeof(in_from));
-#ifdef SV_RUNTIME_PORT
-	in_local_slot = (sock == NS_SERVER) ? pPacket->server_slot : 0;
-#endif
 	if (pPacket->pPacketData)
 		free(pPacket->pPacketData);
 
@@ -1110,254 +746,8 @@ qboolean NET_LagPacket(qboolean newdata, netsrc_t sock, netadr_t *from, sizebuf_
 	return TRUE;
 }
 
-#ifdef SV_RUNTIME_PORT
-static int NET_GetServerSlotCount(void)
-{
-	return 1 + s_runtime_extra_port_count;
-}
-
-static SOCKET NET_GetServerSocketBySlot(int slot)
-{
-	if (slot <= 0)
-		return ip_sockets[NS_SERVER];
-	if (slot <= s_runtime_extra_port_count)
-		return s_runtime_extra_sockets[slot - 1];
-	return INV_SOCK;
-}
-
-static int NET_GetServerPortBySlot(int slot)
-{
-	if (slot >= 1 && slot <= s_runtime_extra_port_count)
-		return s_runtime_extra_ports[slot - 1];
-	return s_runtime_server_port;
-}
-
-static SOCKET NET_GetServerSocketForSend(int slot)
-{
-	SOCKET net_socket = NET_GetServerSocketBySlot(slot);
-	if (net_socket == INV_SOCK)
-		net_socket = ip_sockets[NS_SERVER];
-	return net_socket;
-}
-
-static bool NET_RemoteAdrEqual(const netadr_t& a, const netadr_t& b)
-{
-	if (a.type != b.type)
-		return false;
-	if (a.type == NA_IP)
-	{
-		return a.ip[0] == b.ip[0] &&
-			a.ip[1] == b.ip[1] &&
-			a.ip[2] == b.ip[2] &&
-			a.ip[3] == b.ip[3] &&
-			a.port == b.port;
-	}
-	return false;
-}
-
-static void NET_RemotePortMapReset(void)
-{
-	Q_memset(s_remote_port_map, 0, sizeof(s_remote_port_map));
-	s_remote_port_clock = 0;
-}
-
-static unsigned int NET_RemotePortMapBucket(const netadr_t& adr)
-{
-	unsigned int h = (unsigned int)adr.ip[0] |
-		((unsigned int)adr.ip[1] << 8) |
-		((unsigned int)adr.ip[2] << 16) |
-		((unsigned int)adr.ip[3] << 24);
-	h ^= ((unsigned int)adr.port << 16) | ((unsigned int)adr.port >> 16);
-	h *= 2654435761u;
-	h ^= h >> 16;
-	return h & (NET_REMOTE_PORT_MAP_BUCKETS - 1);
-}
-
-static void NET_RemotePortMapUpdate(const netadr_t& adr, int slot)
-{
-	if (s_runtime_extra_port_count <= 0)
-		return;
-	if (adr.type != NA_IP)
-		return;
-	if (slot < 0 || slot >= NET_GetServerSlotCount())
-		return;
-
-	net_remote_port_entry_t *bucket = s_remote_port_map[NET_RemotePortMapBucket(adr)];
-	int empty = -1;
-	int oldest = 0;
-	unsigned long long oldestStamp = ~0ULL;
-
-	for (int i = 0; i < NET_REMOTE_PORT_MAP_WAYS; i++)
-	{
-		net_remote_port_entry_t *entry = &bucket[i];
-		if (entry->adr.type == NA_UNUSED)
-		{
-			if (empty < 0)
-				empty = i;
-			continue;
-		}
-		if (NET_RemoteAdrEqual(entry->adr, adr))
-		{
-			entry->slot = slot;
-			entry->stamp = ++s_remote_port_clock;
-			return;
-		}
-		if (entry->stamp < oldestStamp)
-		{
-			oldestStamp = entry->stamp;
-			oldest = i;
-		}
-	}
-
-	int index = (empty >= 0) ? empty : oldest;
-	bucket[index].adr = adr;
-	bucket[index].slot = slot;
-	bucket[index].stamp = ++s_remote_port_clock;
-}
-
-static int NET_RemotePortMapLookup(const netadr_t& adr)
-{
-	if (s_runtime_extra_port_count <= 0)
-		return 0;
-	if (adr.type != NA_IP)
-		return 0;
-
-	net_remote_port_entry_t *bucket = s_remote_port_map[NET_RemotePortMapBucket(adr)];
-	for (int i = 0; i < NET_REMOTE_PORT_MAP_WAYS; i++)
-	{
-		net_remote_port_entry_t *entry = &bucket[i];
-		if (entry->adr.type != NA_UNUSED && NET_RemoteAdrEqual(entry->adr, adr))
-		{
-			if (entry->slot >= 0 && entry->slot < NET_GetServerSlotCount())
-			{
-				entry->stamp = ++s_remote_port_clock;
-				return entry->slot;
-			}
-			return 0;
-		}
-	}
-	return 0;
-}
-
-static int NET_ResolveSendServerSlot(const netadr_t& to)
-{
-	if (s_runtime_extra_port_count <= 0)
-		return 0;
-	if (to.type != NA_IP)
-		return 0;
-
-	NET_ThreadLock();
-	int slot = NET_RemotePortMapLookup(to);
-	NET_ThreadUnlock();
-	return slot;
-}
-
-static void NET_FDSetExtraServerSockets(fd_set *fdset, SOCKET *number)
-{
-	for (int i = 0; i < s_runtime_extra_port_count; i++)
-	{
-		SOCKET net_socket = s_runtime_extra_sockets[i];
-		if (net_socket != INV_SOCK)
-		{
-			FD_SET(net_socket, fdset);
-			if (*number < net_socket)
-				*number = net_socket;
-		}
-	}
-}
-
-static int NET_RecvMultiServerSocket(unsigned char *buf)
-{
-	int count = NET_GetServerSlotCount();
-	int start = s_server_recv_rr % count;
-	s_server_recv_rr = (start + 1) % count;
-
-	for (int n = 0; n < count; n++)
-	{
-		int slot = (start + n) % count;
-		SOCKET net_socket = NET_GetServerSocketBySlot(slot);
-		if (net_socket == INV_SOCK)
-			continue;
-
-		struct sockaddr from;
-		socklen_t fromlen = sizeof(from);
-		int ret = CRehldsPlatformHolder::get()->recvfrom(net_socket, (char *)buf, MAX_UDP_PACKET, 0, &from, &fromlen);
-		if (ret == -1)
-		{
-			int err = NET_GetLastError();
-#ifdef _WIN32
-			if (err == WSAENETRESET)
-				continue;
-#endif // _WIN32
-
-			if (err != WSAEWOULDBLOCK && err != WSAECONNRESET && err != WSAECONNREFUSED)
-			{
-				if (err == WSAEMSGSIZE)
-				{
-					Con_DPrintf("%s: Ignoring oversized network message\n", __func__);
-				}
-				else if (g_pcls.state != ca_dedicated)
-				{
-					Sys_Error("%s: %s", __func__, NET_ErrorString(err));
-				}
-				else
-				{
-					Con_Printf("%s: %s\n", __func__, NET_ErrorString(err));
-				}
-			}
-			continue;
-		}
-
-		SockadrToNetadr(&from, &in_from);
-		if (ret != MAX_UDP_PACKET)
-		{
-			in_local_slot = slot;
-			NET_RemotePortMapUpdate(in_from, slot);
-			return ret;
-		}
-
-		Con_NetPrintf("%s: Oversize packet from %s\n", __func__, NET_AdrToString(in_from));
-	}
-
-	return -1;
-}
-
-int NET_GetRecvServerSlot(void)
-{
-	return s_net_message_server_slot;
-}
-
-void NET_GetLocalAdrForSlot(int slot, netadr_t *adr)
-{
-	*adr = net_local_adr;
-	if (slot > 0 && slot <= s_runtime_extra_port_count)
-		adr->port = htons((unsigned short)NET_GetServerPortBySlot(slot));
-}
-#endif // SV_RUNTIME_PORT
-
 void NET_FlushSocket(netsrc_t sock)
 {
-#ifdef SV_RUNTIME_PORT
-	if (sock == NS_SERVER)
-	{
-		for (int slot = 0; slot < NET_GetServerSlotCount(); slot++)
-		{
-			SOCKET net_socket = NET_GetServerSocketBySlot(slot);
-			if (net_socket == INV_SOCK)
-				continue;
-
-			struct sockaddr from;
-			socklen_t fromlen;
-			unsigned char buf[MAX_UDP_PACKET];
-
-			fromlen = 16;
-			while (CRehldsPlatformHolder::get()->recvfrom(net_socket, (char*)buf, sizeof buf, 0, &from, &fromlen) > 0)
-				;
-		}
-		return;
-	}
-#endif // SV_RUNTIME_PORT
-
 	SOCKET net_socket = ip_sockets[sock];
 	if (net_socket != INV_SOCK)
 	{
@@ -1492,18 +882,7 @@ qboolean NET_QueuePacket(netsrc_t sock)
 			SOCKET net_socket = INV_SOCK;
 
 			if (protocol == 0)
-			{
-#ifdef SV_RUNTIME_PORT
-				if (sock == NS_SERVER && s_runtime_extra_port_count > 0)
-				{
-					ret = NET_RecvMultiServerSocket(buf);
-					if (ret != -1)
-						break;
-					continue;
-				}
-#endif // SV_RUNTIME_PORT
 				net_socket = ip_sockets[sock];
-			}
 #ifdef _WIN32
 			else
 				net_socket = ipx_sockets[sock];
@@ -1542,11 +921,6 @@ qboolean NET_QueuePacket(netsrc_t sock)
 			}
 
 			SockadrToNetadr(&from, &in_from);
-#ifdef SV_RUNTIME_PORT
-			in_local_slot = 0;
-			if (sock == NS_SERVER)
-				NET_RemotePortMapUpdate(in_from, 0);
-#endif // SV_RUNTIME_PORT
 			if (ret != MAX_UDP_PACKET)
 				break;
 
@@ -1666,9 +1040,6 @@ DLL_EXPORT int NET_Sleep_Timeout()
 			}
 #endif // _WIN32
 		}
-#ifdef SV_RUNTIME_PORT
-		NET_FDSetExtraServerSockets(&fdset, &number);
-#endif
 		res = select((int)(number + 1), &fdset, NULL, NULL, &tv);
 	}
 	else
@@ -1707,9 +1078,6 @@ int NET_Sleep()
 		}
 #endif // _WIN32
 	}
-#ifdef SV_RUNTIME_PORT
-	NET_FDSetExtraServerSockets(&fdset, &number);
-#endif
 
 	struct timeval tv;
 	tv.tv_sec = 0;
@@ -1736,9 +1104,6 @@ DWORD WINAPI NET_ThreadMain(LPVOID lpThreadParameter)
 				{
 					net_messages_t *pmsg = NET_AllocMsg(in_message.cursize);
 					pmsg->next = nullptr;
-#ifdef SV_RUNTIME_PORT
-					pmsg->server_slot = (sock == NS_SERVER) ? in_local_slot : 0;
-#endif
 					Q_memcpy(pmsg->buffer, in_message.data, in_message.cursize);
 					Q_memcpy(&pmsg->from, &in_from, sizeof(pmsg->from));
 
@@ -1773,80 +1138,6 @@ DWORD WINAPI NET_ThreadMain(LPVOID lpThreadParameter)
 
 #endif // _WIN32
 
-#ifndef _WIN32
-// Receives UDP packets on its own thread and pushes complete messages into
-// the same queue the Windows network thread uses. The main thread only reads
-// finished packets, so socket I/O and split-packet reassembly run in parallel
-// with the game frame. Nothing here calls the game DLL or AMXX.
-static void *NET_ThreadMainPosix(void *)
-{
-	while (!net_thread_stop_requested)
-	{
-		fd_set fdset;
-		FD_ZERO(&fdset);
-
-		SOCKET number = 0;
-		for (int sock = 0; sock < NS_MAX; sock++)
-		{
-			SOCKET net_socket = ip_sockets[sock];
-			if (net_socket != INV_SOCK)
-			{
-				FD_SET(net_socket, &fdset);
-
-				if (number < net_socket)
-					number = net_socket;
-			}
-		}
-#ifdef SV_RUNTIME_PORT
-		NET_FDSetExtraServerSockets(&fdset, &number);
-#endif
-
-		struct timeval tv;
-		tv.tv_sec = 0;
-		tv.tv_usec = 20 * 1000;
-
-		int ready = select((int)(number + 1), &fdset, NULL, NULL, &tv);
-		if (ready <= 0)
-			continue;
-
-		for (int sock = 0; sock < NS_MAX; sock++)
-		{
-			bool bret;
-
-			NET_ThreadLock();
-			bret = NET_QueuePacket((netsrc_t)sock);
-			if (bret)
-			{
-				net_messages_t *pmsg = NET_AllocMsg(in_message.cursize);
-				pmsg->next = nullptr;
-#ifdef SV_RUNTIME_PORT
-				pmsg->server_slot = (sock == NS_SERVER) ? in_local_slot : 0;
-#endif
-				Q_memcpy(pmsg->buffer, in_message.data, in_message.cursize);
-				Q_memcpy(&pmsg->from, &in_from, sizeof(pmsg->from));
-
-				// add to tail of the list
-				net_messages_t *p = messages[sock];
-				if (p)
-				{
-					while (p->next)
-						p = p->next;
-
-					p->next = pmsg;
-				}
-				else
-				{
-					messages[sock] = pmsg;
-				}
-			}
-			NET_ThreadUnlock();
-		}
-	}
-
-	return NULL;
-}
-#endif // _WIN32
-
 void NET_StartThread()
 {
 	if (use_thread)
@@ -1865,24 +1156,6 @@ void NET_StartThread()
 				use_thread = FALSE;
 				Sys_Error("%s: Couldn't initialize network thread, run without -netthread\n", __func__);
 			}
-#else
-			// Recursive, because NET_LagPacket -> NET_ClearLagData takes the
-			// same lock while it is already held (Windows critical sections are
-			// recursive too).
-			pthread_mutexattr_t csattr;
-			pthread_mutexattr_init(&csattr);
-			pthread_mutexattr_settype(&csattr, PTHREAD_MUTEX_RECURSIVE);
-			pthread_mutex_init(&net_cs, &csattr);
-			pthread_mutexattr_destroy(&csattr);
-
-			net_thread_stop_requested = false;
-			if (pthread_create(&hNetThread, NULL, NET_ThreadMainPosix, NULL) != 0)
-			{
-				pthread_mutex_destroy(&net_cs);
-				net_thread_initialized = FALSE;
-				use_thread = FALSE;
-				Sys_Error("%s: Couldn't initialize network thread, run without -netthread\n", __func__);
-			}
 #endif // _WIN32
 		}
 	}
@@ -1897,10 +1170,6 @@ void NET_StopThread()
 #ifdef _WIN32
 			TerminateThread(hNetThread, 0);
 			DeleteCriticalSection(&net_cs);
-#else
-			net_thread_stop_requested = true;
-			pthread_join(hNetThread, NULL);
-			pthread_mutex_destroy(&net_cs);
 #endif // _WIN32
 			net_thread_initialized = FALSE;
 		}
@@ -1951,21 +1220,10 @@ qboolean NET_GetPacket(netsrc_t sock)
 {
 	qboolean bret;
 
-	// Allow switching the receive thread on at runtime. Turning it back off
-	// requires a restart, because queued packets were produced by the thread.
-	if (!use_thread && sv_mt_netthread.value != 0.0f)
-	{
-		use_thread = TRUE;
-		NET_StartThread();
-	}
-
 	NET_AdjustLag();
 	NET_ThreadLock();
 	if (NET_GetLoopPacket(sock, &in_from, &in_message))
 	{
-#ifdef SV_RUNTIME_PORT
-		in_local_slot = 0;
-#endif
 		bret = NET_LagPacket(TRUE, sock, &in_from, &in_message);
 	}
 	else
@@ -1987,9 +1245,6 @@ qboolean NET_GetPacket(netsrc_t sock)
 		Q_memcpy(net_message.data, in_message.data, in_message.cursize);
 		net_message.cursize = in_message.cursize;
 		Q_memcpy(&net_from, &in_from, sizeof(netadr_t));
-#ifdef SV_RUNTIME_PORT
-		s_net_message_server_slot = (sock == NS_SERVER) ? in_local_slot : 0;
-#endif
 		NET_ThreadUnlock();
 		return bret;
 	}
@@ -2001,10 +1256,6 @@ qboolean NET_GetPacket(netsrc_t sock)
 		messages[sock] = pmsg->next;
 		Q_memcpy(net_message.data, pmsg->buffer, net_message.cursize);
 		net_from = pmsg->from;
-#ifdef SV_RUNTIME_PORT
-		in_local_slot = pmsg->server_slot;
-		s_net_message_server_slot = (sock == NS_SERVER) ? in_local_slot : 0;
-#endif
 		msg_readcount = 0;
 		NET_FreeMsg(pmsg);
 		bret = TRUE;
@@ -2025,12 +1276,10 @@ void NET_AllocateQueues()
 	}
 
 	NET_StartThread();
-	NET_StartSendThread();
 }
 
 void NET_FlushQueues()
 {
-	NET_StopSendThread();
 	NET_StopThread();
 
 	for (int i = 0; i < NS_MAX; i++)
@@ -2131,148 +1380,8 @@ void EXT_FUNC NET_SendPacket_api(unsigned int length, void *data, const netadr_t
 	NET_SendPacket(NS_SERVER, length, data, to);
 }
 
-static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker, int serverSlot);
-
-#ifndef _WIN32
-static void NET_SetSendFatalError(int err)
+void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
 {
-	pthread_mutex_lock(&net_send_mutex);
-	net_send_fatal_error = err;
-	pthread_mutex_unlock(&net_send_mutex);
-}
-
-static int NET_TakeSendFatalError()
-{
-	pthread_mutex_lock(&net_send_mutex);
-	int err = net_send_fatal_error;
-	net_send_fatal_error = 0;
-	pthread_mutex_unlock(&net_send_mutex);
-	return err;
-}
-
-static void *NET_SendThreadLoop(void *)
-{
-	while (true)
-	{
-		net_send_job_t job;
-
-		pthread_mutex_lock(&net_send_mutex);
-		while (!net_send_stop && net_send_count == 0)
-		{
-			pthread_cond_wait(&net_send_work_cv, &net_send_mutex);
-		}
-
-		if (net_send_count == 0)
-		{
-			// stop requested and nothing left to drain
-			pthread_mutex_unlock(&net_send_mutex);
-			break;
-		}
-
-		job = net_send_queue[net_send_head];
-		net_send_head = (net_send_head + 1) % NET_SEND_QUEUE_LIMIT;
-		net_send_count--;
-		net_send_worker_total++;
-		pthread_cond_signal(&net_send_space_cv);
-		pthread_mutex_unlock(&net_send_mutex);
-
-		pthread_mutex_lock(&net_send_direct_mutex);
-#ifdef SV_RUNTIME_PORT
-		NET_SendPacketDirect(job.sock, job.length, job.data, job.to, true, job.serverSlot);
-#else
-		NET_SendPacketDirect(job.sock, job.length, job.data, job.to, true, 0);
-#endif
-		pthread_mutex_unlock(&net_send_direct_mutex);
-
-		free(job.data);
-	}
-
-	return NULL;
-}
-
-static void NET_StartSendThread()
-{
-	if (net_send_thread_started)
-		return;
-
-	net_send_stop = false;
-	net_send_head = 0;
-	net_send_tail = 0;
-	net_send_count = 0;
-	net_send_fatal_error = 0;
-	net_send_queued_total = 0;
-	net_send_worker_total = 0;
-	net_send_direct_total = 0;
-	net_send_max_queue = 0;
-
-	if (pthread_create(&net_send_thread, NULL, NET_SendThreadLoop, NULL) != 0)
-	{
-		Con_Printf("WARNING: could not start network send thread\n");
-		return;
-	}
-
-	net_send_thread_started = true;
-}
-
-static void NET_StopSendThread()
-{
-	if (!net_send_thread_started)
-		return;
-
-	pthread_mutex_lock(&net_send_mutex);
-	net_send_stop = true;
-	pthread_cond_broadcast(&net_send_work_cv);
-	pthread_cond_broadcast(&net_send_space_cv);
-	pthread_mutex_unlock(&net_send_mutex);
-
-	pthread_join(net_send_thread, NULL);
-
-	net_send_thread_started = false;
-
-	// the worker drains the queue before exiting, free anything left behind
-	pthread_mutex_lock(&net_send_mutex);
-	while (net_send_count > 0)
-	{
-		free(net_send_queue[net_send_head].data);
-		net_send_head = (net_send_head + 1) % NET_SEND_QUEUE_LIMIT;
-		net_send_count--;
-	}
-	pthread_mutex_unlock(&net_send_mutex);
-}
-#else // _WIN32
-static void NET_StartSendThread() {}
-static void NET_StopSendThread() {}
-#endif // _WIN32
-
-static void NET_MTStatus_f()
-{
-#ifndef _WIN32
-	int queue;
-
-	pthread_mutex_lock(&net_send_mutex);
-	queue = net_send_count;
-	pthread_mutex_unlock(&net_send_mutex);
-
-	Con_Printf("MT: send thread %s (cvar %s), queue %d/%d, queued %d, sent %d, direct %d, max queue %d\n",
-		net_send_thread_started ? "running" : "stopped",
-		sv_mt_sendthread.value != 0.0f ? "on" : "off",
-		queue, NET_SEND_QUEUE_LIMIT,
-		net_send_queued_total, net_send_worker_total, net_send_direct_total, net_send_max_queue);
-#else
-	Con_Printf("MT: send thread is not available on this platform\n");
-#endif
-
-	Con_Printf("MT: receive thread %s (cvar %s)\n",
-		net_thread_initialized ? "running" : "stopped",
-		sv_mt_netthread.value != 0.0f ? "on" : "off");
-
-	MT_MapLoad_PrintStatus();
-}
-
-static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const netadr_t& to, bool fromWorker, int serverSlot)
-{
-	(void)serverSlot;
-
 	if (to.type == NA_LOOPBACK)
 	{
 		NET_SendLoopPacket(sock, length, data, to);
@@ -2288,12 +1397,7 @@ static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const ne
 	}
 	else if (to.type == NA_IP)
 	{
-#ifdef SV_RUNTIME_PORT
-		if (sock == NS_SERVER)
-			net_socket = NET_GetServerSocketForSend(serverSlot);
-		else
-#endif
-			net_socket = ip_sockets[sock];
+		net_socket = ip_sockets[sock];
 		if (net_socket == INV_SOCK)
 			return;
 	}
@@ -2313,12 +1417,7 @@ static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const ne
 #endif // _WIN32
 	else
 	{
-#ifndef _WIN32
-		NET_SetSendFatalError(-1);
-		return;
-#else
 		Sys_Error("%s: bad address type", __func__);
-#endif
 	}
 
 	struct sockaddr addr;
@@ -2347,103 +1446,20 @@ static void NET_SendPacketDirect(netsrc_t sock, int length, void *data, const ne
 		// let dedicated servers continue after errors
 		if (g_pcls.state == ca_dedicated)
 		{
-			if (!fromWorker)
-				Con_Printf("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
+			Con_Printf("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
 		}
 		else
 		{
 			if (err == WSAEADDRNOTAVAIL || err == WSAENOBUFS)
 			{
-				if (!fromWorker)
-					Con_DPrintf("%s: Warning: %s : %s\n", __func__, NET_ErrorString(err), NET_AdrToString(to));
+				Con_DPrintf("%s: Warning: %s : %s\n", __func__, NET_ErrorString(err), NET_AdrToString(to));
 			}
 			else
 			{
-#ifndef _WIN32
-				if (fromWorker)
-					NET_SetSendFatalError(err);
-				else
-#endif
-					Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
+				Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(err));
 			}
 		}
 	}
-}
-
-void NET_SendPacket(netsrc_t sock, int length, void *data, const netadr_t& to)
-{
-	if (to.type == NA_LOOPBACK)
-	{
-		NET_SendLoopPacket(sock, length, data, to);
-		return;
-	}
-
-#ifdef SV_RUNTIME_PORT
-	int serverSlot = (sock == NS_SERVER) ? NET_ResolveSendServerSlot(to) : 0;
-#endif
-
-#ifndef _WIN32
-	int fatal = NET_TakeSendFatalError();
-	if (fatal)
-	{
-		if (fatal == -1)
-			Sys_Error("%s: bad address type", __func__);
-
-		Sys_Error("%s: ERROR: %s\n", __func__, NET_ErrorString(fatal));
-	}
-
-	if (sv_mt_sendthread.value != 0.0f && net_send_thread_started)
-	{
-		net_send_job_t job;
-		job.sock = sock;
-		job.to = to;
-		job.length = length;
-#ifdef SV_RUNTIME_PORT
-		job.serverSlot = serverSlot;
-#endif
-		job.data = (unsigned char *)malloc(length);
-		if (job.data)
-		{
-			Q_memcpy(job.data, data, length);
-
-			pthread_mutex_lock(&net_send_mutex);
-			while (!net_send_stop && net_send_count >= NET_SEND_QUEUE_LIMIT)
-			{
-				pthread_cond_wait(&net_send_space_cv, &net_send_mutex);
-			}
-
-			if (!net_send_stop)
-			{
-				net_send_queue[net_send_tail] = job;
-				net_send_tail = (net_send_tail + 1) % NET_SEND_QUEUE_LIMIT;
-				net_send_count++;
-				net_send_queued_total++;
-				if (net_send_count > net_send_max_queue)
-					net_send_max_queue = net_send_count;
-				pthread_mutex_unlock(&net_send_mutex);
-				pthread_cond_signal(&net_send_work_cv);
-				return;
-			}
-
-			pthread_mutex_unlock(&net_send_mutex);
-			free(job.data);
-		}
-	}
-
-	pthread_mutex_lock(&net_send_direct_mutex);
-#ifdef SV_RUNTIME_PORT
-	NET_SendPacketDirect(sock, length, data, to, false, serverSlot);
-#else
-	NET_SendPacketDirect(sock, length, data, to, false, 0);
-#endif
-	pthread_mutex_unlock(&net_send_direct_mutex);
-#else
-#ifdef SV_RUNTIME_PORT
-	NET_SendPacketDirect(sock, length, data, to, false, serverSlot);
-#else
-	NET_SendPacketDirect(sock, length, data, to, false, 0);
-#endif
-#endif // _WIN32
 }
 
 
@@ -2578,22 +1594,12 @@ void NET_OpenIP()
 
 	if (ip_sockets[NS_SERVER] == INV_SOCK)
 	{
+		// The server port is pinned at compile time. Port cvars and -port are
+		// ignored so the bind port (and Steam game port) can never change.
 		int port = SV_GetConfiguredPort();
 
-#ifdef SV_RUNTIME_PORT
-		// Main engine: the port was resolved once in NET_Init() from
-		// cs_port.cfg (or the 27015 default). Socket bind and Steam use the
-		// same value.
-		Con_Printf("NET: binding server port %d\n", port);
-#else
-		// Option B: the server port is pinned at compile time. All port cvars
-		// and launcher arguments are ignored so the bind port can never
-		// change. The default build pins 27015; a build made with
-		// -DSV_FORCED_PORT=27016 runs a test server on the same IP.
-		// Values seen here are printed for diagnostics only.
 		Con_Printf("NET: server port forced to %d (ip_hostport=%.0f hostport=%.0f port=%.0f)\n",
 			port, iphostport.value, hostport.value, defport.value);
-#endif
 
 		char portString[16];
 		Q_snprintf(portString, sizeof(portString), "%d", port);
@@ -2608,44 +1614,6 @@ void NET_OpenIP()
 			NET_ThreadUnlock();
 			Sys_Error("%s: Couldn't allocate dedicated server IP port %d.", __func__, port);
 		}
-#ifdef SV_RUNTIME_PORT
-		if (ip_sockets[NS_SERVER] != INV_SOCK)
-		{
-			for (int i = 0; i < s_runtime_extra_port_count; i++)
-			{
-				int extraPort = s_runtime_extra_ports[i];
-				SOCKET extraSocket = NET_IPSocket(ipname.string, extraPort, FALSE);
-				if (extraSocket == INV_SOCK)
-				{
-					// Any configured extra port that cannot be bound must stop
-					// startup so the admin never runs with a partial port list.
-					for (int j = 0; j < i; j++)
-					{
-						SOCKET opened = s_runtime_extra_sockets[j];
-						if (opened != INV_SOCK)
-						{
-#ifdef _WIN32
-							CRehldsPlatformHolder::get()->closesocket(opened);
-#else
-							SOCKET_CLOSE(opened);
-#endif
-							s_runtime_extra_sockets[j] = INV_SOCK;
-						}
-					}
-#ifdef _WIN32
-					CRehldsPlatformHolder::get()->closesocket(ip_sockets[NS_SERVER]);
-#else
-					SOCKET_CLOSE(ip_sockets[NS_SERVER]);
-#endif
-					ip_sockets[NS_SERVER] = INV_SOCK;
-					NET_ThreadUnlock();
-					Sys_Error("%s: Couldn't allocate extra server IP port %d.", __func__, extraPort);
-				}
-				s_runtime_extra_sockets[i] = extraSocket;
-				Con_Printf("NET: extra server port %d bound\n", extraPort);
-			}
-		}
-#endif // SV_RUNTIME_PORT
 		sv_port = port;
 	}
 
@@ -2953,25 +1921,6 @@ void NET_Config(qboolean multiplayer)
 #endif //_WIN32
 		}
 
-#ifdef SV_RUNTIME_PORT
-		for (int i = 0; i < SV_MAX_EXTRA_PORTS; i++)
-		{
-			if (s_runtime_extra_sockets[i] != INV_SOCK)
-			{
-#ifdef _WIN32
-				CRehldsPlatformHolder::get()->closesocket(s_runtime_extra_sockets[i]);
-#else
-				SOCKET_CLOSE(s_runtime_extra_sockets[i]);
-#endif
-				s_runtime_extra_sockets[i] = INV_SOCK;
-			}
-		}
-		s_server_recv_rr = 0;
-		in_local_slot = 0;
-		s_net_message_server_slot = 0;
-		NET_RemotePortMapReset();
-#endif // SV_RUNTIME_PORT
-
 		NET_ThreadUnlock();
 	}
 
@@ -3014,7 +1963,6 @@ void MaxPlayers_f()
 void NET_Init()
 {
 	Cmd_AddCommand("maxplayers", MaxPlayers_f);
-	Cmd_AddCommand("sv_mt_status", NET_MTStatus_f);
 
 	Cvar_RegisterVariable(&net_address);
 	Cvar_RegisterVariable(&ipname);
@@ -3031,17 +1979,12 @@ void NET_Init()
 #endif // _WIN32
 	Cvar_RegisterVariable(&fakelag);
 	Cvar_RegisterVariable(&fakeloss);
-	Cvar_RegisterVariable(&sv_mt_sendthread);
-	Cvar_RegisterVariable(&sv_mt_netthread);
 	Cvar_RegisterVariable(&net_graph);
 	Cvar_RegisterVariable(&net_graphwidth);
 	Cvar_RegisterVariable(&net_scale);
 	Cvar_RegisterVariable(&net_graphpos);
 
 	if (COM_CheckParm("-netthread"))
-		use_thread = TRUE;
-
-	if (sv_mt_netthread.value != 0.0f)
 		use_thread = TRUE;
 
 	if (COM_CheckParm("-netsleep"))
@@ -3055,20 +1998,8 @@ void NET_Init()
 	if (COM_CheckParm("-noip"))
 		noip = TRUE;
 
-#ifdef SV_RUNTIME_PORT
-	// Main engine: resolve the port and optional extra ports once from
-	// cs_port.cfg next to engine_i486.so. Missing file uses SV_FORCED_PORT
-	// (27017); a malformed or unreadable file stops startup with a clear error.
-	NET_LoadPortConfig();
-	char runtimePortString[16];
-	Q_snprintf(runtimePortString, sizeof(runtimePortString), "%d", s_runtime_server_port);
-	Cvar_DirectSet(&iphostport, "0");
-	Cvar_DirectSet(&hostport, runtimePortString);
-	Cvar_DirectSet(&defport, runtimePortString);
-#else
-	// Option B: the server port is pinned by SV_FORCED_PORT in NET_OpenIP(),
-	// so the launcher's -port argument is intentionally not applied here.
-#endif
+	// The server port is pinned by SV_FORCED_PORT in NET_OpenIP(), so the
+	// launcher's -port argument is intentionally ignored.
 
 	int clockwindow_ = COM_CheckParm("-clockwindow");
 	if (clockwindow_)
@@ -3114,9 +2045,6 @@ void NET_ClearLagData(qboolean bClient, qboolean bServer)
 
 void NET_Shutdown()
 {
-	NET_StopSendThread();
-	NET_StopThread();
-
 	NET_ThreadLock();
 
 	NET_ClearLaggedList(g_pLagData);

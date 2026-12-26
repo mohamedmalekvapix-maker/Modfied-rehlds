@@ -28,7 +28,7 @@
 
 #include "precompiled.h"
 
-RH_TLS playermove_t *pmove;
+playermove_t *pmove;
 movevars_t sv_movevars;
 
 cvar_t pm_showclip = { "pm_showclip", "0", 0, 0.0f, NULL };

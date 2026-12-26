@@ -8,10 +8,10 @@
  * engine when a customer or build code changes.
  */
 #ifndef CSLIC_CUSTOMER_CODE
-#define CSLIC_CUSTOMER_CODE   "CUST-TEST01"
+#define CSLIC_CUSTOMER_CODE   "CUST-000003"
 #endif
 #ifndef CSLIC_BUILD_CODE
-#define CSLIC_BUILD_CODE      "CSMT-B-TEST01-AAAAAA"
+#define CSLIC_BUILD_CODE      "CSMT-B-000003-SIMPLE"
 #endif
 #define CSLIC_FEATURE         "mt_pmove"
 
@@ -21,7 +21,7 @@
 #define CSLIC_ACTIVATE_PATH   "/api/activate.php"
 #define CSLIC_REVALIDATE_PATH "/api/revalidate.php"
 #ifndef CSLIC_ENGINE_VERSION
-#define CSLIC_ENGINE_VERSION  "csmt-engine-test27016"
+#define CSLIC_ENGINE_VERSION  "cs-simple-engine-27015"
 #endif
 
 /*

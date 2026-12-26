@@ -283,15 +283,10 @@ void CSteam3Server::Activate()
 		if (m_bLanOnly)
 			eSMode = eServerModeNoAuthentication;
 
-		// The Steam game port follows the same resolved port the engine binds
-		// in NET_OpenIP(): cs_port.cfg/default on the main engine, or the
-		// compile-time forced port on customer builds.
+		// The Steam game port follows the same compile-time forced port the
+		// engine binds in NET_OpenIP().
 		gamePort = SV_GetConfiguredPort();
-#ifdef SV_RUNTIME_PORT
-		Con_Printf("Steam: game server port %d\n", gamePort);
-#else
 		Con_Printf("Steam: game server port forced to %d\n", gamePort);
-#endif
 
 		int nAppId = GetGameAppID();
 		if (nAppId > 0 && g_pcls.state == ca_dedicated)

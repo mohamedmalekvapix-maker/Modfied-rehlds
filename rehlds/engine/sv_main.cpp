@@ -27,8 +27,6 @@
 */
 
 #include "precompiled.h"
-#include "sv_mt_pmove.h"
-#include "mt_mapload.h"
 #ifdef CSLIC_ENABLED
 #include "cs_license.h"
 #endif
@@ -208,11 +206,6 @@ cvar_t sv_newunit = { "sv_newunit", "0", 0, 0.0f, NULL };
 
 cvar_t sv_clienttrace = { "sv_clienttrace", "1", FCVAR_SERVER, 0.0f, NULL };
 cvar_t sv_timeout = { "sv_timeout", "60", 0, 0.0f, NULL };
-cvar_t sv_mt_profile = { "sv_mt_profile", "0", 0, 0.0f, NULL };
-cvar_t sv_mt_mapload = { "sv_mt_mapload", "0", 0, 0.0f, NULL };
-cvar_t sv_mt_mapload_threads = { "sv_mt_mapload_threads", "2", 0, 0.0f, NULL };
-cvar_t sv_mt_pmove = { "sv_mt_pmove", "0", 0, 0.0f, NULL };
-cvar_t sv_mt_pmove_threads = { "sv_mt_pmove_threads", "2", 0, 0.0f, NULL };
 #ifdef REHLDS_FIXES
 // Hard deadline (in seconds) for a client to complete a reconnect after a level change.
 // A client that SV_InactivateClients put into the reconnect-pending state but that never
@@ -2955,27 +2948,11 @@ NOXREF void SVC_InfoString(void)
 	if (noip && !noipx)
 		Q_strncpy(address, NET_AdrToString(net_local_ipx_adr), 255);
 	else
-	{
-#ifdef SV_RUNTIME_PORT
-		netadr_t queryAdr;
-		NET_GetLocalAdrForSlot(NET_GetRecvServerSlot(), &queryAdr);
-		Q_strncpy(address, NET_AdrToString(queryAdr), 255);
-#else
 		Q_strncpy(address, NET_AdrToString(net_local_adr), 255);
-#endif
-	}
 
 	Q_strcpy(szOS, "w");
 #else
-#ifdef SV_RUNTIME_PORT
-	{
-		netadr_t queryAdr;
-		NET_GetLocalAdrForSlot(NET_GetRecvServerSlot(), &queryAdr);
-		Q_strncpy(address, NET_AdrToString(queryAdr), 255);
-	}
-#else
 	Q_strncpy(address, NET_AdrToString(net_local_adr), 255);
-#endif
 	Q_strcpy(szOS, "l");
 
 #endif // _WIN32
@@ -3082,15 +3059,7 @@ NOXREF void SVC_Info(qboolean bDetailed)
 		MSG_WriteString(&buf, "LOOPBACK");
 	}
 	else
-	{
-#ifdef SV_RUNTIME_PORT
-		netadr_t queryAdr;
-		NET_GetLocalAdrForSlot(NET_GetRecvServerSlot(), &queryAdr);
-		MSG_WriteString(&buf, NET_AdrToString(queryAdr));
-#else
 		MSG_WriteString(&buf, NET_AdrToString(net_local_adr));
-#endif
-	}
 
 	MSG_WriteString(&buf, Cvar_VariableString("hostname"));
 	MSG_WriteString(&buf, g_psv.name);
@@ -4031,9 +4000,6 @@ void SV_ReadPackets(void)
 			}
 		}
 	}
-
-	// Execute any movement commands collected from this frame's packets.
-	SV_MT_PM_Flush();
 }
 
 void SV_CheckTimeouts(void)
@@ -6390,14 +6356,10 @@ void EXT_FUNC SV_ActivateServer_internal(int runPhysics)
 #ifdef REHLDS_FIXES
 	Info_SetFieldsToTransmit();
 #endif
-
-	MT_MapLoad_End();
 }
 
 void SV_ServerShutdown(void)
 {
-	MT_MapLoad_End();
-
 	Steam_NotifyOfLevelChange();
 	gGlobalVariables.time = g_psv.time;
 
@@ -6434,10 +6396,6 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 			}
 		}
 	}
-
-	// The old map is gone; never run its queued usercmds against new edicts.
-	SV_MT_PM_Reset();
-
 	if (g_bOutOfDateRestart)
 	{
 		g_bOutOfDateRestart = FALSE;
@@ -6448,8 +6406,6 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 	Log_Printf("Loading map \"%s\"\n", server);
 	Log_PrintServerVars();
 	NET_Config((qboolean)(g_psvs.maxclients > 1));
-
-	MT_MapLoad_Begin(server);
 
 	pszhost = Cvar_VariableString("hostname");
 	if (pszhost && *pszhost == '\0')
@@ -6597,11 +6553,8 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 	{
 		Con_Printf("Couldn't spawn server %s\n", g_psv.modelname);
 		g_psv.active = FALSE;
-		MT_MapLoad_End();
 		return 0;
 	}
-
-	MT_MapLoad_AddEntities(g_psv.worldmodel->entities);
 
 #ifdef REHLDS_FIXES
 	// Originally check was called only in singleplayer mode, that is why this "if" here (see Mod_LeafPVS, gPVS is not NULL for multiplayer)
@@ -6626,7 +6579,6 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 		{
 			Con_Printf("Couldn't CRC client side dll:  %s\n", szDllName);
 			g_psv.active = FALSE;
-			MT_MapLoad_End();
 			return 0;
 		}
 	}
@@ -6641,7 +6593,6 @@ int SV_SpawnServer(qboolean bIsDemo, char *server, char *startspot)
 		{
 			Con_Printf("Couldn't CRC server map:  %s\n", g_psv.modelname);
 			g_psv.active = FALSE;
-			MT_MapLoad_End();
 			return 0;
 		}
 		CM_CalcPAS(g_psv.worldmodel);
@@ -8320,59 +8271,6 @@ void SV_CheckMapDifferences(void)
 	}
 }
 
-enum sv_mt_profile_phase_e
-{
-	SV_MT_PROF_CHECK_CMDS = 0,
-	SV_MT_PROF_READ_PACKETS,
-	SV_MT_PROF_PHYSICS,
-	SV_MT_PROF_RESOURCES,
-	SV_MT_PROF_TIMEOUTS,
-	SV_MT_PROF_SEND_MESSAGES,
-	SV_MT_PROF_MAP_DIFFS,
-	SV_MT_PROF_STATS,
-	SV_MT_PROF_STEAM,
-	SV_MT_PROF_TOTAL,
-	SV_MT_PROF_PHASE_COUNT
-};
-
-static double sv_mt_profile_accum[SV_MT_PROF_PHASE_COUNT];
-static int sv_mt_profile_frames;
-static double sv_mt_profile_next_report;
-
-static void SV_MT_ProfileReport()
-{
-	if (sv_mt_profile_frames <= 0)
-		return;
-
-	const double scale = 1000.0 / (double)sv_mt_profile_frames;
-	Con_Printf(
-		"[MT] frames=%d total=%.3fms check=%.3f read=%.3f phys=%.3f res=%.3f timeout=%.3f send=%.3f map=%.3f stats=%.3f steam=%.3f pmcmd=%.1f pm_prep=%.3f pm_move=%.3f pm_fin=%.3f pm_imp=%.3f pm_post=%.3f\n",
-		sv_mt_profile_frames,
-		sv_mt_profile_accum[SV_MT_PROF_TOTAL] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_CHECK_CMDS] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_READ_PACKETS] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_PHYSICS] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_RESOURCES] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_TIMEOUTS] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_SEND_MESSAGES] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_MAP_DIFFS] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_STATS] * scale,
-		sv_mt_profile_accum[SV_MT_PROF_STEAM] * scale,
-		(double)sv_mt_pm_profile_cmds / (double)sv_mt_profile_frames,
-		sv_mt_pm_profile_prepare * scale,
-		sv_mt_pm_profile_pmove * scale,
-		sv_mt_pm_profile_finish * scale,
-		sv_mt_pm_profile_impacts * scale,
-		sv_mt_pm_profile_post * scale);
-
-	sv_mt_pm_profile_prepare = 0.0;
-	sv_mt_pm_profile_pmove = 0.0;
-	sv_mt_pm_profile_finish = 0.0;
-	sv_mt_pm_profile_impacts = 0.0;
-	sv_mt_pm_profile_post = 0.0;
-	sv_mt_pm_profile_cmds = 0;
-}
-
 void SV_Frame()
 {
 	g_RehldsHookchains.m_SV_Frame.callChain(SV_Frame_Internal);
@@ -8383,55 +8281,21 @@ void EXT_FUNC SV_Frame_Internal()
 	if (!g_psv.active)
 		return;
 
-	const bool mtProfile = sv_mt_profile.value != 0.0f;
-	const double mtFrameStart = mtProfile ? Sys_FloatTime() : 0.0;
-
-	auto run = [&](int phase, void (*fn)())
-	{
-		if (!mtProfile)
-		{
-			fn();
-			return;
-		}
-
-		const double start = Sys_FloatTime();
-		fn();
-		sv_mt_profile_accum[phase] += Sys_FloatTime() - start;
-	};
-
 	gGlobalVariables.frametime = host_frametime;
 	g_psv.oldtime = g_psv.time;
-	run(SV_MT_PROF_CHECK_CMDS, SV_CheckCmdTimes);
-	run(SV_MT_PROF_READ_PACKETS, SV_ReadPackets);
+	SV_CheckCmdTimes();
+	SV_ReadPackets();
 	if (SV_IsSimulating())
 	{
-		run(SV_MT_PROF_PHYSICS, SV_Physics);
+		SV_Physics();
 		g_psv.time += host_frametime;
 	}
-	run(SV_MT_PROF_RESOURCES, SV_RequestMissingResourcesFromClients);
-	run(SV_MT_PROF_TIMEOUTS, SV_CheckTimeouts);
-	run(SV_MT_PROF_SEND_MESSAGES, SV_SendClientMessages);
-	run(SV_MT_PROF_MAP_DIFFS, SV_CheckMapDifferences);
-	run(SV_MT_PROF_STATS, SV_GatherStatistics);
-	run(SV_MT_PROF_STEAM, Steam_RunFrame);
-
-	if (!mtProfile)
-		return;
-
-	const double now = Sys_FloatTime();
-	sv_mt_profile_accum[SV_MT_PROF_TOTAL] += now - mtFrameStart;
-	++sv_mt_profile_frames;
-
-	if (sv_mt_profile_next_report == 0.0)
-		sv_mt_profile_next_report = now + 5.0;
-
-	if (now >= sv_mt_profile_next_report)
-	{
-		SV_MT_ProfileReport();
-		Q_memset(sv_mt_profile_accum, 0, sizeof(sv_mt_profile_accum));
-		sv_mt_profile_frames = 0;
-		sv_mt_profile_next_report = now + 5.0;
-	}
+	SV_RequestMissingResourcesFromClients();
+	SV_CheckTimeouts();
+	SV_SendClientMessages();
+	SV_CheckMapDifferences();
+	SV_GatherStatistics();
+	Steam_RunFrame();
 }
 
 void SV_Drop_f(void)
@@ -8607,11 +8471,6 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_skyvec_y);
 	Cvar_RegisterVariable(&sv_skyvec_z);
 	Cvar_RegisterVariable(&sv_timeout);
-	Cvar_RegisterVariable(&sv_mt_profile);
-	Cvar_RegisterVariable(&sv_mt_mapload);
-	Cvar_RegisterVariable(&sv_mt_mapload_threads);
-	Cvar_RegisterVariable(&sv_mt_pmove);
-	Cvar_RegisterVariable(&sv_mt_pmove_threads);
 #ifdef REHLDS_FIXES
 	Cvar_RegisterVariable(&sv_reconnect_timeout);
 #endif // REHLDS_FIXES
@@ -8734,9 +8593,6 @@ void SV_Init(void)
 
 void SV_Shutdown(void)
 {
-	SV_MT_PM_Reset();
-	SV_MT_PM_Shutdown();
-
 #if (defined(REHLDS_OPT_PEDANTIC) || defined(REHLDS_FIXES)) && defined REHLDS_JIT
 	g_DeltaJitRegistry.Cleanup();
 #endif

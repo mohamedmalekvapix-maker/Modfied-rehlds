@@ -70,10 +70,8 @@ std::vector<info_field_t *> g_info_transmitted_fields;
 const char* EXT_FUNC Info_ValueForKey(const char *s, const char *lookup)
 {
 #ifdef REHLDS_FIXES
-	// PM_Move can call this from several movement worker threads; keep the
-	// rotating return buffers per thread.
-	static RH_TLS char valueBuf[INFO_MAX_BUFFER_VALUES][MAX_KV_LEN];
-	static RH_TLS int valueIndex;
+	static char valueBuf[INFO_MAX_BUFFER_VALUES][MAX_KV_LEN];
+	static int valueIndex;
 
 	size_t lookupLen = Q_strlen(lookup);
 	while (*s == '\\')

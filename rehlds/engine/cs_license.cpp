@@ -13,13 +13,13 @@
  */
 
 /*
- * Level 3 license gate for the multithreaded pmove feature.
+ * Customer license gate.
  *
  * The worker thread never touches game state. It:
  *   - builds a stable machine fingerprint and instance id,
  *   - activates/revalidates against the license server over HTTPS,
  *   - verifies the Ed25519 token locally,
- *   - publishes one int (the MT gate) and queues console lines.
+ *   - publishes one int (the license gate) and queues console lines.
  *
  * The game thread only drains those console lines and reads the gate.
  */
@@ -2019,7 +2019,7 @@ static void cslic_perform_request(const char *key, const char *token,
 			else
 				cslic_queue_msg("[cs-license] Support: %s", CSLIC_SUPPORT_URL);
 			if (!allowed)
-				cslic_queue_msg("[cs-license] MT features are disabled until the license can be validated.");
+				cslic_queue_msg("[cs-license] Server connections are blocked until the license can be validated.");
 		}
 
 		free(resp);
@@ -2058,7 +2058,7 @@ static void cslic_perform_request(const char *key, const char *token,
 			cslic_format_time(claims.grace, grace, sizeof(grace));
 			cslic_queue_msg("[cs-license] License OK for %s. Expires %s (grace %s).",
 				CSLIC_BUILD_CODE, until, grace);
-			cslic_queue_msg("[cs-license] MT gate OPEN. Set sv_mt_pmove 1 to use it.");
+			cslic_queue_msg("[cs-license] License gate OPEN.");
 			if (s_discord[0])
 				cslic_queue_msg("[cs-license] Support: %s", s_discord);
 
@@ -2079,7 +2079,7 @@ static void cslic_perform_request(const char *key, const char *token,
 			: now + CSLIC_DEFINITIVE_RETRY_SECONDS;
 		pthread_mutex_unlock(&s_lock);
 		__atomic_store_n(&s_mt_allowed, 0, __ATOMIC_RELEASE);
-		cslic_queue_msg("[cs-license] License server returned an invalid token. MT gate CLOSED.");
+		cslic_queue_msg("[cs-license] License server returned an invalid token. License gate CLOSED.");
 		free(resp);
 		return;
 	}
@@ -2132,7 +2132,7 @@ static void cslic_perform_request(const char *key, const char *token,
 
 		cslic_queue_msg("[cs-license] License server: %s (%s)", message, code);
 		if (!allowed)
-			cslic_queue_msg("[cs-license] MT features are disabled until the license can be validated.");
+			cslic_queue_msg("[cs-license] Server connections are blocked until the license can be validated.");
 		if (discord[0])
 			cslic_queue_msg("[cs-license] Support: %s", discord);
 	}
@@ -2339,11 +2339,7 @@ static void cslic_cmd_status_f(void)
 		Con_Printf("[cs-license] last_success=%s\n", last);
 	}
 
-	Con_Printf("[cs-license] mt_gate=%s\n", gate ? "OPEN" : "CLOSED");
-
-	cvar_t *mt = Cvar_FindVar("sv_mt_pmove");
-	Con_Printf("[cs-license] sv_mt_pmove=%s (must be 1 as well)\n",
-		mt && mt->string ? mt->string : "0");
+	Con_Printf("[cs-license] license_gate=%s\n", gate ? "OPEN" : "CLOSED");
 
 	if (last_error[0])
 		Con_Printf("[cs-license] last_error=%s\n", last_error);
@@ -2421,12 +2417,12 @@ void CS_License_Init(void)
 		cslic_path(path, sizeof(path), CSLIC_KEY_FILE);
 		Con_Printf("[cs-license] No license key. Put it in %s or run: cs_license_key CSMT-XXXX-XXXX-XXXX-XXXX\n",
 			path);
-		Con_Printf("[cs-license] MT gate CLOSED. Support: %s\n", support);
+		Con_Printf("[cs-license] License gate CLOSED. Support: %s\n", support);
 	}
 	else if (!s_claims.valid)
 	{
 		Con_Printf("[cs-license] License key loaded. Waiting for activation...\n");
-		Con_Printf("[cs-license] MT gate CLOSED until activation succeeds. Support: %s\n",
+		Con_Printf("[cs-license] License gate CLOSED until activation succeeds. Support: %s\n",
 			support);
 	}
 	else
@@ -2437,10 +2433,8 @@ void CS_License_Init(void)
 		cslic_format_time(s_claims.grace, grace, sizeof(grace));
 		int allowed = cslic_claims_allowed(&s_claims, time(NULL));
 
-		Con_Printf("[cs-license] Token valid until %s (grace %s). MT gate %s.\n",
+		Con_Printf("[cs-license] Token valid until %s (grace %s). License gate %s.\n",
 			expires, grace, allowed ? "OPEN" : "CLOSED");
-		if (allowed)
-			Con_Printf("[cs-license] Set sv_mt_pmove 1 to enable multithreaded movement.\n");
 	}
 
 	if (s_key[0])
@@ -2462,7 +2456,7 @@ void CS_License_Init(void)
 	}
 	else
 	{
-		Con_Printf("[cs-license] ERROR: cannot start license worker. MT gate CLOSED.\n");
+		Con_Printf("[cs-license] ERROR: cannot start license worker. License gate CLOSED.\n");
 		__atomic_store_n(&s_mt_allowed, 0, __ATOMIC_RELEASE);
 	}
 }

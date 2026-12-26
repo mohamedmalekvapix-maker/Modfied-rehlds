@@ -33,33 +33,28 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_SHARED_LIBRARY_CXX_FLAGS "")
 set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "")
 
-# Customer builds pin the server bind/Steam port at compile time. The default
-# build targets 27015; pass -DSV_FORCED_PORT=27016 to build an engine for a
-# second server on the same IP.
+# This simple engine build pins the server bind/Steam port at compile time.
+# The default is 27015; -DSV_FORCED_PORT=27016 builds a separate test engine.
+# Port cvars and the -port launcher argument are ignored.
 #
-# The main server engine (built with -DSV_RUNTIME_PORT=ON) uses SV_FORCED_PORT
-# only as the fallback default (27017 unless overridden) and reads the actual
-# port and optional extra_ports from cs_port.cfg next to engine_i486.so at
-# startup.
-option(SV_RUNTIME_PORT "Read the server bind/Steam port from cs_port.cfg at startup" OFF)
+# SV_RUNTIME_PORT is kept for build-script compatibility and must stay OFF:
+# the simple engine does not include cs_port.cfg/runtime-port support.
+option(SV_RUNTIME_PORT "Unsupported on the simple engine; must stay OFF" OFF)
 if (SV_RUNTIME_PORT)
-	set(_sv_forced_port_default "27017")
-else()
-	set(_sv_forced_port_default "27015")
+	message(FATAL_ERROR "SV_RUNTIME_PORT=ON is not supported by the simple engine; keep SV_RUNTIME_PORT=OFF")
 endif()
-set(SV_FORCED_PORT "${_sv_forced_port_default}" CACHE STRING "Game port pinned by this engine build (or runtime default)")
+set(SV_FORCED_PORT "27015" CACHE STRING "Game port pinned by this engine build")
 
-# Customer license gate. ON keeps the existing customer/test behavior. The
-# main server build passes -DCSLIC_ENABLED=OFF so no license code, strings,
-# TLS stack, or player gate are compiled into the engine.
+# Customer license gate. ON compiles the license worker and HTTPS client into
+# the engine. The main server build passes -DCSLIC_ENABLED=OFF.
 option(CSLIC_ENABLED "Compile the customer license gate and HTTPS client into the engine" ON)
 
 if (CSLIC_ENABLED)
-	# Per-customer license identity. Defaults keep the existing test identity;
-	# customer builds override these with -D options (see the customer workflow).
-	set(CSLIC_CUSTOMER_CODE "CUST-TEST01" CACHE STRING "Customer code compiled into the engine")
-	set(CSLIC_BUILD_CODE "CSMT-B-TEST01-AAAAAA" CACHE STRING "Build code compiled into the engine")
-	set(CSLIC_ENGINE_VERSION "csmt-engine-test27016" CACHE STRING "Engine version sent to the license server")
+	# Per-customer license identity. Defaults are the simple-engine identity;
+	# customer workflows can override these with -D options.
+	set(CSLIC_CUSTOMER_CODE "CUST-000003" CACHE STRING "Customer code compiled into the engine")
+	set(CSLIC_BUILD_CODE "CSMT-B-000003-SIMPLE" CACHE STRING "Build code compiled into the engine")
+	set(CSLIC_ENGINE_VERSION "cs-simple-engine-27015" CACHE STRING "Engine version sent to the license server")
 
 	string(LENGTH "${CSLIC_CUSTOMER_CODE}" CSLIC_CUSTOMER_CODE_LEN)
 	if (CSLIC_CUSTOMER_CODE_LEN LESS 2 OR CSLIC_CUSTOMER_CODE_LEN GREATER 31 OR NOT "${CSLIC_CUSTOMER_CODE}" MATCHES "^[A-Z0-9][A-Z0-9-]*$")
@@ -166,7 +161,6 @@ set(ENGINE_SRCS
 	engine/sv_phys.cpp
 	engine/sv_move.cpp
 	engine/sv_pmove.cpp
-	engine/sv_mt_pmove.cpp
 	engine/sv_log.cpp
 	engine/sv_remoteaccess.cpp
 	engine/sv_steam3.cpp
@@ -186,7 +180,6 @@ set(ENGINE_SRCS
 	engine/pr_edict.cpp
 	engine/wad.cpp
 	engine/model.cpp
-	engine/mt_mapload.cpp
 	engine/world.cpp
 	engine/zone.cpp
 	engine/cmd.cpp
@@ -381,10 +374,6 @@ if (CSLIC_ENABLED)
 		CSLIC_BUILD_CODE="${CSLIC_BUILD_CODE}"
 		CSLIC_ENGINE_VERSION="${CSLIC_ENGINE_VERSION}"
 	)
-endif()
-
-if (SV_RUNTIME_PORT)
-	target_compile_definitions(engine PRIVATE SV_RUNTIME_PORT=1)
 endif()
 
 target_sources(engine PRIVATE
